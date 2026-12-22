@@ -203,7 +203,33 @@ The bot tells paid users about this in `/start`, `/unlock` and `/status`, and re
    Keep a single instance (SQLite + in-memory rate limiter).
 3. **Move to an external database** — replace the small storage layer in `db.py` (`users`, `licenses`, `usage`, `webhook_events`) with Postgres or another managed database and update `app.py`/`bot.py` construction accordingly. The SQL schema in `db.py` maps 1:1 to tables if you want to keep the same queries.
 
-Optional mitigation for idle spin-down (both free and paid): have an external uptime monitor request `GET /health` every 5–10 minutes. That reduces cold starts and may reduce spin-downs, but it does **not** make the filesystem persistent.
+#### Keeping the free service awake (optional, free, with caveats)
+
+Render's free plan has **no always-on toggle**. Per [Render's free-tier docs](https://render.com/docs/free) (checked December 2026):
+
+- A free web service **spins down after 15 minutes without inbound traffic** (HTTP requests or WebSocket messages) and takes about a minute to wake on the next request.
+- Whenever it spins down, restarts, or redeploys, **changes to its local filesystem are lost** — including `users.db`.
+- Each workspace gets **750 free instance hours per calendar month** across all its free web services; if they are used up, Render suspends the free services until the next month.
+- Paid compute plans do not spin down.
+
+**The free workaround:** keep the service warm with an **external** monitor that sends `GET https://<your-service>.onrender.com/health` every **5–10 minutes**. Any inbound request resets the 15-minute idle timer, so the service never reaches the idle threshold.
+
+1. Create a free account with a scheduler/monitor such as [cron-job.org](https://cron-job.org), UptimeRobot, or Better Stack.
+2. Add a monitor for `https://<your-service>.onrender.com/health` (plain HTTP GET; no headers or secrets needed).
+3. Set the interval to **5 minutes** (10 also works; anything under 15 avoids spin-down). Use a request timeout of at least 60 seconds so the check survives a cold start.
+4. Confirm in Render's logs and **Billing → Monthly Included Usage** that the service is awake and hours are accumulating as expected.
+
+`/health` returns `{"ok": true}` without authentication, does not touch SQLite, and makes no outbound calls, so pings are cheap and safe to repeat.
+
+**Trade-offs you must know:**
+
+- **Instance-hour budget:** one service kept awake 24/7 uses about **720 hours in a 30-day month or 744 hours in a 31-day month**, out of 750. That fits exactly **one** free web service with almost no headroom. Do not keep a second free web service warm in the same workspace, or you may burn the allowance and have all free services suspended until the 1st of the next month.
+- **It does not fix persistence:** a pinger keeps the process running, but a Render-initiated restart, deploy, crash, or any period where the pinger fails for 15+ minutes still wipes `users.db` on a free instance. Only a paid instance with a persistent disk, or an external database, fixes that.
+- **It is still a free instance:** Render may restart it at any time, and free instances are not intended for production. If the monitor is delayed and the service does sleep, the next request pays the ~1 minute cold-start cost.
+- **Telegram vs. Gumroad during a cold start:** Telegram retries failed webhook deliveries, so a late reply is usually still delivered. Gumroad Ping retries are shorter and can be missed; the 24-hour license re-verification still catches revocations on the user's next command.
+- **Ping the base URL, not a secret-bearing URL:** `/health` needs no token. Never put bot tokens, webhook secrets, or license keys in the monitored URL.
+
+If you need guaranteed zero spin-downs and durable state, the supported route is a paid Render instance with a persistent disk (see the previous section). A free alternative outside Render is an always-free VM (for example Oracle Cloud's Always Free tier), where you would run the same `uvicorn` command yourself; that trades Render's simplicity for server administration.
 
 ---
 
@@ -326,7 +352,7 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 
 - **Ephemeral storage on Render free tier**: see *Persistence, restarts and Render's free tier* above. Committed SQLite state survives process restarts while the file exists, but a free-tier spin-down/redeploy can wipe it — users then lose `/setup` state, P&L, free-quota counters and stored unlocks. Paid users re-run `/unlock <LICENSE_KEY>` (key in their Gumroad receipt) to restore access.
 - **Single instance only**: SQLite and the in-memory rate limiter assume one process/instance. Do not scale horizontally without moving state to a shared store.
-- **Render free spin-down / cold starts**: Free services sleep after inactivity; the first request (including Telegram and Gumroad webhooks) may take tens of seconds to wake. Telegram retries deliveries, but very slow cold starts can delay replies. Gumroad expects a 2xx response within ~5 seconds and drops deliveries after its limited retries, so a sleeping free instance can miss `cancellation`/`subscription_ended`/`refund` callbacks; the 24h license re-verification still catches them on the user's next command. Use an always-on instance (and/or a `/health` uptime ping) if instant revocation matters.
+- **Render free spin-down / cold starts**: Free services sleep after 15 minutes without inbound traffic; the first request (including Telegram and Gumroad webhooks) may take about a minute to wake. Telegram retries deliveries, but slow cold starts delay replies. Gumroad expects a fast 2xx response and drops deliveries after limited retries, so a sleeping free instance can miss `cancellation`/`subscription_ended`/`refund` callbacks; the 24h license re-verification still catches them on the user's next command. An external `/health` pinger every 5–10 minutes can keep one free service warm (see *Keeping the free service awake* above for the instance-hour math and caveats), but it does not make SQLite persistent. If instant revocation and durable state matter, use a paid always-on instance with a persistent disk.
 - **Daily reset is manual**: `/resetday` must be sent at the start of a trading day (or call `/setup` again). The bot does not auto-reset daily P/L at midnight.
 - **Pip assumptions — and how to override them**: `/size` defaults to `pip_size = 0.0001` price units and `pip_value_per_lot = $10` per standard lot per pip. That only fits **USD-quoted major pairs** (EURUSD, GBPUSD, AUDUSD, …). For everything else pass the two optional arguments: `/size <entry> <stop> <pip_value_per_lot> <pip_size>`.
   - JPY pair example (USDJPY 150.00 → 149.50, $6.70 per pip per lot): `/size 150.00 149.50 6.7 0.01` → 50 pips, risk $100.00, **0.29 lots**.
