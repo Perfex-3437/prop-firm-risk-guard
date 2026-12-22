@@ -99,7 +99,7 @@ Never commit `.env` or real secrets — `.gitignore` already excludes it.
 
 ## Deploying to Render (free tier)
 
-1. Push this repository to GitHub/GitLab (or use Render's "Public Git repository" with your own fork).
+1. This project is published at **https://github.com/Perfex-3437/prop-firm-risk-guard** (public). Fork it into your own account if you prefer, or point Render at it directly.
 2. In Render: **New → Blueprint**, select the repo. `render.yaml` creates a free Python web service named `prop-firm-risk-guard` with:
    - build: `pip install -r requirements.txt`
    - start: `uvicorn app:app --host 0.0.0.0 --port $PORT`
