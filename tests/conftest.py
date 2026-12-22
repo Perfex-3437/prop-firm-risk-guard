@@ -96,11 +96,33 @@ class FakeGumroad:
     def set_result(self, license_key: str, result: LicenseResult) -> None:
         self.results[license_key] = result
 
-    def set_valid(self, license_key: str, email: str = "trader@example.com") -> None:
+    def set_valid(
+        self,
+        license_key: str,
+        email: str = "trader@example.com",
+        *,
+        recurrence: str | None = None,
+        is_subscription: bool = False,
+    ) -> None:
         self.set_result(
             license_key,
-            LicenseResult(valid=True, code="ok", message="License verified.", email=email),
+            LicenseResult(
+                valid=True,
+                code="ok",
+                message="License verified.",
+                email=email,
+                recurrence=recurrence,
+                is_subscription=is_subscription or bool(recurrence),
+            ),
         )
+
+    def set_subscription(
+        self,
+        license_key: str,
+        email: str = "trader@example.com",
+        recurrence: str = "monthly",
+    ) -> None:
+        self.set_valid(license_key, email, recurrence=recurrence, is_subscription=True)
 
     async def verify_license(self, license_key: str) -> LicenseResult:
         self.calls.append(license_key)

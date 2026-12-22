@@ -271,6 +271,65 @@ class TestGumroadWebhook:
         assert harness.db.get_license(CHAT_ID).status == "refunded"
         harness.close()
 
+    def test_resource_subscription_token_auth_and_cancellation_semantics(self, tmp_path):
+        secret = "whsec_token"
+        harness, application = make_harness_and_app(tmp_path, gumroad_webhook_secret=secret)
+        harness.gumroad.set_subscription("VALID-TEST-KEY", "paid@example.com", "monthly")
+        harness.send("/setup 10000 1 500 1000 forex")
+        assert "Paid plan unlocked" in harness.send("/unlock VALID-TEST-KEY")
+        assert harness.db.get_license(CHAT_ID).billing == "monthly"
+        with TestClient(application) as client:
+            # API resource-subscription callbacks are unsigned; the shared-secret
+            # token in post_url authenticates them.
+            cancelled = client.post(
+                f"/webhooks/gumroad?token={secret}",
+                data={
+                    "resource_name": "cancellation",
+                    "license_key": "VALID-TEST-KEY",
+                    "user_email": "paid@example.com",
+                    "product_id": TEST_PRODUCT_ID,
+                    "subscription_id": "sub_123",
+                    "recurrence": "monthly",
+                    "cancelled": "true",
+                    "cancelled_at": "2027-01-22T00:00:00Z",
+                },
+            )
+            assert cancelled.status_code == 200
+            assert cancelled.json() == {"ok": True, "event": "cancellation", "matched": 1}
+            licence = harness.db.get_license(CHAT_ID)
+            assert licence.status == "active"  # access continues until the paid period ends
+            assert licence.verified_at == "2026-12-22T10:00:00+00:00"
+
+            for url in (
+                "/webhooks/gumroad?token=wrong",
+                "/webhooks/gumroad",
+            ):
+                rejected = client.post(
+                    url,
+                    data={"resource_name": "cancellation", "license_key": "VALID-TEST-KEY"},
+                )
+                assert rejected.status_code == 401
+            assert harness.db.get_license(CHAT_ID).status == "active"
+
+            ended = client.post(
+                f"/webhooks/gumroad?token={secret}",
+                data={
+                    "resource_name": "subscription_ended",
+                    "license_key": "VALID-TEST-KEY",
+                    "user_email": "paid@example.com",
+                    "product_id": TEST_PRODUCT_ID,
+                    "subscription_id": "sub_123",
+                    "recurrence": "monthly",
+                    "ended_at": "2027-01-22T00:00:00Z",
+                    "ended_reason": "cancelled",
+                },
+            )
+            assert ended.status_code == 200
+            assert ended.json() == {"ok": True, "event": "subscription_ended", "matched": 1}
+            assert harness.db.get_license(CHAT_ID).status == "cancelled"
+            assert harness.db.get_license(CHAT_ID).billing == "monthly"
+        harness.close()
+
     def test_unsigned_webhook_accepted_with_warning_when_no_secret(self, tmp_path, caplog):
         harness, application = make_harness_and_app(tmp_path, gumroad_webhook_secret="")
         unlock_user(harness)

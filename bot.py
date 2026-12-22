@@ -115,6 +115,43 @@ def _fmt_distance(value: float) -> str:
     return format_number(value, 4)
 
 
+def _billing_from_result(result: LicenseResult) -> str:
+    """Derive the stored billing label from a Gumroad verify result."""
+    if result.is_subscription:
+        return result.recurrence or "subscription"
+    return "one_time"
+
+
+def billing_summary(billing: str | None) -> str | None:
+    """Human-readable description of how Gumroad bills this license."""
+    if not billing:
+        return None
+    if billing == "one_time":
+        return "one-time Gumroad purchase (not recurring)"
+    if billing == "subscription":
+        return "recurring Gumroad membership (billing interval not reported)"
+    return f"recurring Gumroad membership (billed {billing})"
+
+
+def _unlock_billing_text(result: LicenseResult) -> str:
+    if result.is_subscription:
+        if result.recurrence:
+            return (
+                f"Gumroad billing: {result.recurrence} membership — Gumroad collects the recurring "
+                "payments. Cancelling stops future charges; access continues until the end of the "
+                "paid period and is then downgraded automatically."
+            )
+        return (
+            "Gumroad billing: recurring membership — Gumroad collects the recurring payments. "
+            "Cancelling stops future charges; access continues until the end of the paid period "
+            "and is then downgraded automatically."
+        )
+    return (
+        "Gumroad billing: one-time purchase (not recurring). If you expected monthly/yearly "
+        "billing, check that you bought the membership product."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Rate limiting (in-memory, per chat_id, sliding window)
 # ---------------------------------------------------------------------------
@@ -499,6 +536,7 @@ class RiskGuardBot:
                 now_iso,
                 row.last_event or "reverify",
                 now_iso,
+                billing=_billing_from_result(result),
             )
             log.info("License re-verified for chat_id=%s", chat_id)
             return None, True
@@ -539,9 +577,12 @@ class RiskGuardBot:
     def handle_gumroad_event(self, event: GumroadEvent, *, trusted: bool) -> dict[str, Any]:
         """Apply a classified Gumroad webhook event to stored licenses.
 
-        ``trusted`` means the request carried a valid Gumroad signature; only
-        then is ``verified_at`` refreshed. Unsigned activations are stored with
-        ``verified_at=None`` so the next command re-verifies via the API.
+        ``trusted`` means the request was authenticated (valid Gumroad
+        signature or shared-secret token); only then is ``verified_at``
+        refreshed. Unsigned activations are stored with ``verified_at=None``
+        so the next command re-verifies via the API. A ``cancellation`` event
+        only records the request: access continues until the end of the paid
+        period, when ``subscription_ended`` or API re-verification ends it.
         """
         now_iso = self.now_iso()
         base: dict[str, Any] = {"ok": True, "event": event.event}
@@ -570,7 +611,20 @@ class RiskGuardBot:
             return {**base, "matched": 0, "ignored": "unknown_event"}
 
         test_suffix = " (test)" if event.is_test else ""
-        if event.event in ("refund", "subscription_ended"):
+        if event.event == "cancellation":
+            # Gumroad sends `cancellation` when the subscriber requests
+            # cancellation. Access continues until the end of the paid period
+            # (the future `cancelled_at` date), so status/verified_at stay
+            # untouched here; `subscription_ended` or the next verify-API check
+            # ends access. Do not revoke a paying subscriber early.
+            chat_ids = self.db.record_license_event(
+                license_key=event.license_key,
+                email=event.email,
+                last_event=f"cancellation{test_suffix}",
+                now=now_iso,
+            )
+            detail = f"cancellation{test_suffix}; access continues until period end"
+        elif event.event in ("refund", "subscription_ended"):
             status = "refunded" if event.event == "refund" else "cancelled"
             chat_ids = self.db.revoke_licenses(
                 license_key=event.license_key,
@@ -581,7 +635,7 @@ class RiskGuardBot:
             )
             detail = f"{event.event}{test_suffix}"
         else:
-            # sale / subscription_updated
+            # sale / subscription_updated (includes restarted / renewal)
             verified_at = now_iso if trusted else None
             chat_ids = self.db.activate_licenses(
                 license_key=event.license_key,
@@ -589,6 +643,7 @@ class RiskGuardBot:
                 verified_at=verified_at,
                 last_event=f"{event.event}{test_suffix}",
                 now=now_iso,
+                billing=event.billing,
             )
             state = "refreshed" if trusted else "pending_reverify"
             detail = f"{event.event}{test_suffix}; verified_at={state}"
@@ -616,9 +671,15 @@ class RiskGuardBot:
         limit = self.settings.free_daily_limit
         link = self.settings.gumroad_product_url
         if link:
-            upgrade_line = f"Paid plan (unlimited /size calculations): {link}"
+            upgrade_line = (
+                "Paid plan (Gumroad membership — monthly or yearly, unlimited /size calculations): "
+                f"{link}"
+            )
         else:
-            upgrade_line = "Paid plan: subscription link is not configured on this deployment yet."
+            upgrade_line = (
+                "Paid plan (Gumroad membership — monthly or yearly): link is not configured "
+                "on this deployment yet."
+            )
 
         return "\n".join(
             [
@@ -756,10 +817,14 @@ class RiskGuardBot:
             "(calendar day in WAT, UTC+1 — resets at midnight WAT)."
         )
         if link:
-            parts.append(f"Unlock unlimited /size calculations with the paid plan:\n{link}")
+            parts.append(
+                "Unlock unlimited /size calculations with the paid plan "
+                f"(Gumroad membership — monthly or yearly):\n{link}"
+            )
         else:
             parts.append(
-                "Unlock unlimited /size calculations with the paid plan. "
+                "Unlock unlimited /size calculations with the paid plan "
+                "(Gumroad membership — monthly or yearly). "
                 "(Subscription link is not configured on this deployment yet.)"
             )
         parts.append(
@@ -957,6 +1022,9 @@ class RiskGuardBot:
                 f"{verified_text}. Re-verified with Gumroad at most every "
                 f"{self.settings.license_ttl_hours:g}h when you use the bot."
             )
+            billing = billing_summary(licence.billing)
+            if billing:
+                lines.append(f"Billing: {billing}.")
         else:
             used = self.db.get_usage(chat_id, wat_day_key(self._now_utc()))
             lines.append(
@@ -970,11 +1038,15 @@ class RiskGuardBot:
                 )
             else:
                 if link:
-                    lines.append(f"Unlimited /size calculations with the paid plan: {link}")
+                    lines.append(
+                        "Unlimited /size calculations with the paid plan "
+                        f"(Gumroad membership — monthly or yearly): {link}"
+                    )
                 else:
                     lines.append(
                         "Unlimited /size calculations with the paid plan "
-                        "(subscription link is not configured on this deployment yet)."
+                        "(Gumroad membership — monthly or yearly; link is not configured on "
+                        "this deployment yet)."
                     )
                 lines.append("Already paid? Unlock with: /unlock <LICENSE_KEY>")
 
@@ -1026,15 +1098,26 @@ class RiskGuardBot:
             )
 
         now_iso = self.now_iso()
-        self.db.upsert_license(chat_id, key, result.email, "active", now_iso, "unlock", now_iso)
-        log.info("License unlocked for chat_id=%s", chat_id)
+        billing = _billing_from_result(result)
+        self.db.upsert_license(
+            chat_id,
+            key,
+            result.email,
+            "active",
+            now_iso,
+            "unlock",
+            now_iso,
+            billing=billing,
+        )
+        log.info("License unlocked for chat_id=%s (billing=%s)", chat_id, billing)
         ttl = self.settings.license_ttl_hours
         return "\n".join(
             [
                 "Paid plan unlocked — unlimited /size calculations are now active for this chat.",
                 "",
+                _unlock_billing_text(result),
                 f"License verified with Gumroad. It is re-verified with Gumroad at most every {ttl:g} hours "
-                "when you use the bot, and refunded/cancelled licenses are downgraded automatically.",
+                "when you use the bot, and refunded or ended licenses are downgraded automatically.",
                 "Your key is stored only to re-check your subscription and is never posted back to Telegram.",
                 "",
                 "Heads-up: this deployment uses an ephemeral SQLite database (Render free tier wipes it on "

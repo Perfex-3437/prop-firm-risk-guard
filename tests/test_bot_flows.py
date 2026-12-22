@@ -747,6 +747,44 @@ class TestUnlock:
         assert licence.license_key == "SECOND-KEY" and licence.email == "second@example.com"
         assert env.db.get_usage(CHAT_ID, "2026-12-22") == 1
 
+    @pytest.mark.parametrize("interval", ["monthly", "yearly"])
+    def test_unlock_reports_recurring_membership_billing(self, env, interval):
+        env.gumroad.set_subscription("SUB-KEY-1234", "member@example.com", interval)
+        reply = env.send("/unlock SUB-KEY-1234")
+        assert "Paid plan unlocked" in reply
+        assert f"Gumroad billing: {interval} membership" in reply
+        assert "Gumroad collects the recurring payments" in reply
+        assert "one-time purchase" not in reply
+        licence = env.db.get_license(CHAT_ID)
+        assert licence.status == "active"
+        assert licence.billing == interval
+
+        status = env.send("/status")
+        assert "Plan: PAID" in status
+        assert f"Billing: recurring Gumroad membership (billed {interval})." in status
+        assert "one-time" not in status
+
+    def test_unlock_reports_one_time_purchase(self, env):
+        env.gumroad.set_valid("ONE-TIME-KEY", "buyer@example.com")
+        reply = env.send("/unlock ONE-TIME-KEY")
+        assert "Paid plan unlocked" in reply
+        assert "Gumroad billing: one-time purchase (not recurring)." in reply
+        assert "check that you bought the membership product" in reply
+        assert env.db.get_license(CHAT_ID).billing == "one_time"
+        status = env.send("/status")
+        assert "Billing: one-time Gumroad purchase (not recurring)." in status
+
+    def test_unlock_subscription_without_interval(self, env):
+        env.gumroad.set_result(
+            "SUB-KEY-1234",
+            LicenseResult(True, "ok", "License verified.", email="m@example.com", is_subscription=True),
+        )
+        reply = env.send("/unlock SUB-KEY-1234")
+        assert "Gumroad billing: recurring membership" in reply
+        assert env.db.get_license(CHAT_ID).billing == "subscription"
+        status = env.send("/status")
+        assert "Billing: recurring Gumroad membership (billing interval not reported)." in status
+
 
 class TestLicenseReverification:
     def _unlocked(self, tmp_path, **overrides):
@@ -1091,6 +1129,103 @@ class TestGumroadEvents:
         )
         assert result["matched"] == 1
         assert env.db.get_license(CHAT_ID).status == "cancelled"
+
+    def test_cancellation_keeps_access_until_subscription_ends(self, env):
+        self._unlocked(env)
+        env.clock.advance(minutes=5)
+        result = env.bot.handle_gumroad_event(
+            GumroadEvent(
+                event="cancellation",
+                license_key="VALID-TEST-KEY",
+                recurrence="monthly",
+                billing="monthly",
+            ),
+            trusted=True,
+        )
+        assert result == {"ok": True, "event": "cancellation", "matched": 1}
+        licence = env.db.get_license(CHAT_ID)
+        assert licence.status == "active"
+        assert licence.verified_at == "2026-12-22T10:00:00+00:00"  # untouched: access continues
+        assert licence.last_event == "cancellation"
+
+        # Still paid during the paid period. After the 24h TTL the API says valid.
+        env.gumroad.set_subscription("VALID-TEST-KEY", "paid@example.com", "monthly")
+        env.clock.advance(hours=25)
+        reply = env.send("/size 1.0850 1.0835")
+        assert "TRADE ALLOWED" in reply
+        assert "Paid plan: unlimited /size calculations." in reply
+        assert env.db.get_license(CHAT_ID).status == "active"
+
+        # When Gumroad actually ends the membership, access is revoked.
+        result = env.bot.handle_gumroad_event(
+            GumroadEvent(
+                event="subscription_ended",
+                license_key="VALID-TEST-KEY",
+                recurrence="monthly",
+                billing="monthly",
+            ),
+            trusted=True,
+        )
+        assert result == {"ok": True, "event": "subscription_ended", "matched": 1}
+        licence = env.db.get_license(CHAT_ID)
+        assert (licence.status, licence.last_event) == ("cancelled", "subscription_ended")
+        status = env.send("/status")
+        assert "Plan: FREE" in status
+        assert "License on file: cancelled (not active)." in status
+
+    def test_cancelled_membership_downgraded_on_reverify_after_period_end(self, tmp_path):
+        env = make_harness(tmp_path, **FAST)
+        env.send("/setup 10000 1 500 1000 forex")
+        env.gumroad.set_subscription("VALID-TEST-KEY", "paid@example.com", "yearly")
+        env.send("/unlock VALID-TEST-KEY")
+        env.bot.handle_gumroad_event(
+            GumroadEvent(event="cancellation", license_key="VALID-TEST-KEY", recurrence="yearly"),
+            trusted=True,
+        )
+        assert env.db.get_license(CHAT_ID).status == "active"
+
+        # Later, Gumroad's verify API fills subscription_cancelled_at (end timestamp).
+        env.clock.advance(hours=25)
+        env.gumroad.set_result(
+            "VALID-TEST-KEY",
+            LicenseResult(False, "cancelled", "This subscription was cancelled."),
+        )
+        reply = env.send("/size 1.0850 1.0835")
+        assert "Your paid license is no longer active. This subscription was cancelled." in reply
+        assert "Free plan: 2 of 3 /size calculations left today" in reply
+        assert env.db.get_license(CHAT_ID).status == "cancelled"
+        env.close()
+
+    def test_renewal_sale_event_keeps_paid_access_and_records_billing(self, env):
+        self._unlocked(env)
+        env.clock.advance(hours=25)
+        result = env.bot.handle_gumroad_event(
+            GumroadEvent(event="sale", license_key="VALID-TEST-KEY", recurrence="yearly", billing="yearly"),
+            trusted=True,
+        )
+        assert result == {"ok": True, "event": "sale", "matched": 1}
+        licence = env.db.get_license(CHAT_ID)
+        assert licence.status == "active"
+        assert licence.billing == "yearly"
+        assert licence.verified_at == "2026-12-23T11:00:00+00:00"  # trusted renewal refreshes
+        reply = env.send("/size 1.0850 1.0835")
+        assert "Paid plan: unlimited /size calculations." in reply
+        assert "Billing: recurring Gumroad membership (billed yearly)." in env.send("/status")
+
+    def test_reverification_updates_billing_type(self, tmp_path):
+        env = make_harness(tmp_path, **FAST)
+        env.send("/setup 10000 1 500 1000 forex")
+        env.gumroad.set_valid("VALID-TEST-KEY", "paid@example.com")  # initially seen as one-time
+        env.send("/unlock VALID-TEST-KEY")
+        assert env.db.get_license(CHAT_ID).billing == "one_time"
+
+        env.gumroad.set_subscription("VALID-TEST-KEY", "paid@example.com", "yearly")
+        env.clock.advance(hours=25)
+        status = env.send("/status")
+        assert "Plan: PAID" in status
+        assert "Billing: recurring Gumroad membership (billed yearly)." in status
+        assert env.db.get_license(CHAT_ID).billing == "yearly"
+        env.close()
 
     def test_product_mismatch_and_unknown_events_are_ignored(self, env):
         self._unlocked(env)

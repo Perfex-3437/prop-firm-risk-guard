@@ -8,16 +8,32 @@ License verification
 A key is rejected when:
 * ``success`` is not ``True``;
 * ``purchase.refunded`` is true;
-* ``purchase.subscription_cancelled_at`` or ``subscription_ended_at`` is set;
+* ``purchase.subscription_cancelled_at``, ``subscription_ended_at`` or
+  ``subscription_failed_at`` is set (Gumroad documents these as membership
+  *end* timestamps, not the cancellation-request time);
 * ``purchase.product_id`` does not match the configured product (when returned);
-* (extra safety) the purchase was charged back, is disputed and not won, or the
-  subscription failed to renew.
+* (extra safety) the purchase was charged back or is disputed and not won.
+
+Recurring memberships
+---------------------
+Monthly/yearly payments are collected by Gumroad, not by this service. A valid
+verify response carries ``purchase.recurrence`` (e.g. ``monthly``/``yearly``)
+and ``purchase.subscription_id`` for memberships; both are surfaced so the bot
+can tell the user whether their key is a recurring membership or a one-time
+purchase. Renewals keep the same key and verify as valid; when a membership
+actually ends Gumroad fills an end timestamp and the next verification revokes
+access.
 
 Ping webhook signature (Gumroad's documented scheme)
 ----------------------------------------------------
 ``X-Gumroad-Signature: t=<unix seconds>,v1=<hex>`` where ``v1`` is the hex
 HMAC-SHA256 of ``"<t>." + raw_request_body`` keyed with the signing secret.
 Requests with a timestamp more than 300 seconds away are rejected.
+
+Gumroad's signing applies to Ping deliveries. API ``resource_subscriptions``
+callbacks (cancellation / subscription_ended / refund / ...) are not signed
+with that secret, so the app can alternatively authenticate them with a
+``?token=<GUMROAD_WEBHOOK_SECRET>`` query parameter on the callback URL.
 """
 from __future__ import annotations
 
@@ -64,10 +80,20 @@ class LicenseResult:
     email: str | None = None
     product_id: str | None = None
     retryable: bool = False
+    recurrence: str | None = None
+    is_subscription: bool = False
 
 
-def _result(code: str, *, valid: bool = False, retryable: bool = False,
-            email: str | None = None, product_id: str | None = None) -> LicenseResult:
+def _result(
+    code: str,
+    *,
+    valid: bool = False,
+    retryable: bool = False,
+    email: str | None = None,
+    product_id: str | None = None,
+    recurrence: str | None = None,
+    is_subscription: bool = False,
+) -> LicenseResult:
     return LicenseResult(
         valid=valid,
         code=code,
@@ -75,7 +101,21 @@ def _result(code: str, *, valid: bool = False, retryable: bool = False,
         email=email,
         product_id=product_id,
         retryable=retryable,
+        recurrence=recurrence,
+        is_subscription=is_subscription,
     )
+
+
+def _clean_recurrence(value: Any) -> str | None:
+    """Normalize Gumroad's ``recurrence`` (``monthly``, ``yearly``, ...)."""
+    if not isinstance(value, str):
+        return None
+    token = value.strip().lower()
+    if not token or len(token) > 32:
+        return None
+    if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for ch in token):
+        return None
+    return token
 
 
 # ---------------------------------------------------------------------------
@@ -117,8 +157,15 @@ def evaluate_license_payload(payload: Any, product_id: str) -> LicenseResult:
     email = email_raw.strip() if isinstance(email_raw, str) and email_raw.strip() else None
     returned_product = purchase.get("product_id")
     returned_product = str(returned_product) if returned_product not in (None, "") else None
+    recurrence = _clean_recurrence(purchase.get("recurrence"))
+    subscription_id = purchase.get("subscription_id")
+    is_subscription = bool(recurrence) or _is_set(subscription_id)
 
-    # Rejections, in the order documented in the README.
+    # Rejections, in the order documented in the README. For subscriptions,
+    # Gumroad documents the cancellation/ended/failed timestamps as membership
+    # END timestamps: they stay null through the paid period (including after
+    # the customer requests cancellation) and become non-null only once access
+    # should stop. Successful renewals/restarts reset them to null.
     if _is_true(purchase.get("refunded")):
         return _result("refunded", email=email)
     if _is_set(purchase.get("subscription_cancelled_at")):
@@ -136,7 +183,14 @@ def evaluate_license_payload(payload: Any, product_id: str) -> LicenseResult:
     if _is_true(purchase.get("disputed")) and not _is_true(purchase.get("dispute_won")):
         return _result("disputed", email=email)
 
-    return _result("ok", valid=True, email=email, product_id=returned_product)
+    return _result(
+        "ok",
+        valid=True,
+        email=email,
+        product_id=returned_product,
+        recurrence=recurrence,
+        is_subscription=is_subscription,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -292,13 +346,17 @@ def parse_webhook_payload(raw: bytes, content_type: str = "") -> dict[str, Any] 
 
 @dataclass(frozen=True)
 class GumroadEvent:
-    event: str  # sale | refund | subscription_updated | subscription_ended | unknown
+    event: str  # sale | refund | cancellation | subscription_updated | subscription_ended | unknown
     license_key: str | None = None
     email: str | None = None
     product_id: str | None = None
     is_test: bool = False
     product_mismatch: bool = False
     raw_event: str = ""
+    recurrence: str | None = None
+    # 'one_time', a subscription interval ('monthly'/'yearly'/...), 'subscription'
+    # or None when the event does not say.
+    billing: str | None = None
 
 
 def _first_str(payload: Mapping[str, Any], *names: str) -> str | None:
@@ -333,16 +391,17 @@ def _normalize_token(value: Any) -> str:
 _REVOKE_TOKENS = {
     "refund", "refunded", "chargeback", "chargebacked", "dispute", "disputed", "dispute_lost",
 }
-_ENDED_TOKENS = {
-    "subscription_ended", "subscription_end", "subscription_cancelled", "subscription_canceled",
-    "cancellation", "cancelled", "canceled", "ended",
+_ENDED_TOKENS = {"subscription_ended", "subscription_end", "ended", "subscription_terminated"}
+_CANCELLATION_TOKENS = {
+    "cancellation", "subscription_cancelled", "subscription_canceled", "cancelled", "canceled",
 }
 _SUBSCRIPTION_TOKENS = {
     "subscription_updated", "subscription_restarted", "subscription_created",
     "subscription_renewed", "subscription_charge", "dispute_won",
 }
 _SALE_TOKENS = {"sale", "purchase", "subscription_purchase"}
-_CANCELLED_STATUSES = {"cancelled", "canceled", "ended", "inactive", "terminated"}
+_ENDED_STATUSES = {"ended", "inactive", "terminated"}
+_CANCELLATION_STATUSES = {"cancelled", "canceled", "pending_cancellation"}
 
 
 def classify_gumroad_event(
@@ -350,11 +409,19 @@ def classify_gumroad_event(
 ) -> GumroadEvent:
     """Map a Gumroad Ping / resource notification payload to a canonical event.
 
-    Canonical events: ``sale``, ``refund``, ``subscription_updated``,
-    ``subscription_ended`` or ``unknown``. Cancellations are treated as
-    ``subscription_ended`` and disputes/chargebacks as ``refund`` so that access
-    is revoked immediately. ``dispute_won`` and ``subscription_restarted`` are
-    treated as ``subscription_updated`` (access restored, then re-verified).
+    Canonical events: ``sale``, ``refund``, ``cancellation``,
+    ``subscription_updated``, ``subscription_ended`` or ``unknown``.
+
+    * ``refund`` / disputes / chargebacks revoke access immediately.
+    * ``subscription_ended`` revokes access immediately (Gumroad's
+      ``ended_at`` / ``ended_reason`` — the membership has actually ended).
+    * ``cancellation`` only means the subscriber requested cancellation.
+      Gumroad keeps the membership active until the end of the paid period
+      (``cancelled_at`` is that future end time), so access is NOT revoked
+      here; ``subscription_ended`` or the next verify-API check ends it.
+    * ``subscription_updated`` (including ``subscription_restarted`` and
+      ``dispute_won``) restores/refreshes access, then re-verification applies.
+    * ``sale`` covers one-time purchases and recurring membership charges.
     """
     license_key = _first_str(payload, "license_key", "licenseKey", "license")
     email = _first_str(
@@ -362,6 +429,8 @@ def classify_gumroad_event(
     )
     product_id = _first_str(payload, "product_id", "productId")
     is_test = _truthy(payload.get("test"))
+    recurrence = _clean_recurrence(payload.get("recurrence"))
+    subscription_id = _first_str(payload, "subscription_id", "subscriptionId")
 
     raw_tokens: list[str] = []
     for field in ("event", "type", "action", "resource_name", "resource"):
@@ -373,20 +442,25 @@ def classify_gumroad_event(
     refunded_flag = _truthy(payload.get("refunded")) or _truthy(payload.get("chargebacked"))
     status = _normalize_token(payload.get("status") or payload.get("subscription_status"))
     ended_flags = (
-        any(_truthy(payload.get(k)) for k in ("cancelled", "canceled", "ended", "terminated", "access_revoked"))
+        any(_truthy(payload.get(k)) for k in ("ended", "terminated", "access_revoked"))
         or any(
             _is_set(payload.get(k))
-            for k in (
-                "subscription_cancelled_at", "subscription_ended_at", "cancelled_at", "ended_at",
-            )
+            for k in ("subscription_ended_at", "ended_at", "subscription_cancelled_at")
         )
-        or status in _CANCELLED_STATUSES
+        or status in _ENDED_STATUSES
+    )
+    cancellation_flags = (
+        any(_truthy(payload.get(k)) for k in ("cancelled", "canceled"))
+        or _is_set(payload.get("cancelled_at"))
+        or status in _CANCELLATION_STATUSES
     )
 
     if refunded_flag or (token_set & _REVOKE_TOKENS):
         event = "refund"
     elif (token_set & _ENDED_TOKENS) or ended_flags:
         event = "subscription_ended"
+    elif (token_set & _CANCELLATION_TOKENS) or cancellation_flags:
+        event = "cancellation"
     elif token_set & _SUBSCRIPTION_TOKENS:
         event = "subscription_updated"
     elif token_set & _SALE_TOKENS:
@@ -403,6 +477,19 @@ def classify_gumroad_event(
         and str(product_id) != str(configured_product_id)
     )
 
+    is_subscription = bool(
+        subscription_id
+        or recurrence
+        or (token_set & _CANCELLATION_TOKENS)
+        or any(t.startswith("subscription_") for t in token_set)
+    )
+    if event in ("refund", "unknown"):
+        billing = None
+    elif event == "sale":
+        billing = (recurrence or "subscription") if is_subscription else "one_time"
+    else:
+        billing = recurrence or "subscription"
+
     return GumroadEvent(
         event=event,
         license_key=license_key,
@@ -411,4 +498,6 @@ def classify_gumroad_event(
         is_test=is_test,
         product_mismatch=mismatch,
         raw_event=",".join(raw_tokens),
+        recurrence=recurrence,
+        billing=billing,
     )

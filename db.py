@@ -43,7 +43,11 @@ CREATE TABLE IF NOT EXISTS licenses (
     status      TEXT NOT NULL DEFAULT 'active',
     verified_at TEXT,
     last_event  TEXT,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    -- 'one_time' or a subscription interval such as 'monthly' / 'yearly'
+    -- ('subscription' when Gumroad reports a subscription without an interval).
+    -- NULL for rows created before this column existed.
+    billing     TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_licenses_key ON licenses(license_key COLLATE NOCASE);
@@ -126,6 +130,7 @@ class LicenseRow:
     verified_at: str | None
     last_event: str | None
     updated_at: str
+    billing: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -158,6 +163,7 @@ def _license_from_row(row: sqlite3.Row) -> LicenseRow:
         verified_at=(str(row["verified_at"]) if row["verified_at"] else None),
         last_event=(str(row["last_event"]) if row["last_event"] else None),
         updated_at=str(row["updated_at"]),
+        billing=(str(row["billing"]) if row["billing"] else None),
     )
 
 
@@ -188,12 +194,20 @@ class Database:
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.executescript(SCHEMA)
+            self._migrate(conn)
             conn.commit()
         except Exception:
             conn.close()
             raise
         self._conn = conn
         return conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Additive migrations for databases created by earlier versions."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(licenses)")}
+        if "billing" not in columns:
+            conn.execute("ALTER TABLE licenses ADD COLUMN billing TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -319,6 +333,8 @@ class Database:
         verified_at: str | None,
         last_event: str | None,
         now: str,
+        *,
+        billing: str | None = None,
     ) -> LicenseRow:
         key = license_key.strip()
         email_clean = email.strip() if email and email.strip() else None
@@ -326,17 +342,18 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO licenses (
-                    chat_id, license_key, email, status, verified_at, last_event, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    chat_id, license_key, email, status, verified_at, last_event, updated_at, billing
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     license_key = excluded.license_key,
                     email = excluded.email,
                     status = excluded.status,
                     verified_at = excluded.verified_at,
                     last_event = excluded.last_event,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    billing = COALESCE(excluded.billing, licenses.billing)
                 """,
-                (int(chat_id), key, email_clean, status, verified_at, last_event, now),
+                (int(chat_id), key, email_clean, status, verified_at, last_event, now, billing),
             )
             row = conn.execute(
                 "SELECT * FROM licenses WHERE chat_id = ?", (int(chat_id),)
@@ -396,6 +413,7 @@ class Database:
         verified_at: str | None,
         last_event: str,
         now: str,
+        billing: str | None = None,
     ) -> list[int]:
         """Set matching licenses active. ``verified_at=None`` forces a re-check."""
         with self._tx() as conn:
@@ -405,10 +423,35 @@ class Database:
                 conn.execute(
                     """
                     UPDATE licenses
-                       SET status = 'active', verified_at = ?, last_event = ?, updated_at = ?
+                       SET status = 'active', verified_at = ?, last_event = ?, updated_at = ?,
+                           billing = COALESCE(?, billing)
                      WHERE chat_id = ?
                     """,
-                    (verified_at, last_event, now, chat_id),
+                    (verified_at, last_event, now, billing, chat_id),
+                )
+        return chat_ids
+
+    def record_license_event(
+        self,
+        *,
+        license_key: str | None,
+        email: str | None,
+        last_event: str,
+        now: str,
+    ) -> list[int]:
+        """Record an event that does not change access (e.g. subscription cancellation).
+
+        Gumroad keeps a cancelled membership active until the end of the paid
+        period, so ``status`` and ``verified_at`` are deliberately left alone
+        until ``subscription_ended`` or the next API re-verification.
+        """
+        with self._tx() as conn:
+            rows = self._matching_license_rows(conn, license_key, email)
+            chat_ids = [int(r["chat_id"]) for r in rows]
+            for chat_id in chat_ids:
+                conn.execute(
+                    "UPDATE licenses SET last_event = ?, updated_at = ? WHERE chat_id = ?",
+                    (last_event, now, chat_id),
                 )
         return chat_ids
 

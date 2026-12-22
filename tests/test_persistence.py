@@ -166,6 +166,45 @@ class TestAppRestart:
 
 
 class TestCrashAndWipe:
+    def test_old_database_without_billing_column_is_migrated(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / "users.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE licenses (
+                chat_id     INTEGER PRIMARY KEY,
+                license_key TEXT NOT NULL,
+                email       TEXT,
+                status      TEXT NOT NULL DEFAULT 'active',
+                verified_at TEXT,
+                last_event  TEXT,
+                updated_at  TEXT NOT NULL
+            );
+            INSERT INTO licenses (chat_id, license_key, email, status, verified_at, last_event, updated_at)
+            VALUES (1001, 'OLD-KEY', 'old@example.com', 'active',
+                    '2026-12-22T10:00:00+00:00', 'unlock', '2026-12-22T10:00:00+00:00');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        env = make_restartable_harness(tmp_path)
+        assert env.db.get_license(CHAT_ID).billing is None
+        env.db.upsert_license(
+            CHAT_ID,
+            "OLD-KEY",
+            "old@example.com",
+            "active",
+            "2026-12-22T10:00:00+00:00",
+            "reverify",
+            "2026-12-22T11:00:00+00:00",
+            billing="monthly",
+        )
+        assert env.db.get_license(CHAT_ID).billing == "monthly"
+        env.close()
+
     def test_committed_state_survives_an_unclean_shutdown(self, tmp_path):
         # Simulate a crash: the first Database connection is never closed.
         first = make_restartable_harness(tmp_path)

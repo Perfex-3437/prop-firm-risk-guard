@@ -18,8 +18,8 @@ No exchange API keys. No trade execution. No signals. Every bot output carries t
   - Max drawdown tracked from the equity peak (not the initial balance), with the same 80% / 100% alerts.
   - `/size` blocks a trade if risk would exceed the remaining daily loss buffer or the remaining max drawdown buffer, or if either limit is already breached.
 - **Free tier**: 3 valid `/size` calculations per calendar day in **WAT (UTC+1)** per chat; paid licenses are unlimited.
-- **Gumroad license unlock** via `/unlock <LICENSE_KEY>`, re-verified with Gumroad at most every 24 hours the next time the user runs a command or `/status`.
-- **Gumroad webhook** (`POST /webhooks/gumroad`) for sale / refund / subscription events with HMAC signature verification, immediate revocation on refunds/cancellations, and an audit log.
+- **Gumroad license unlock** via `/unlock <LICENSE_KEY>`, re-verified with Gumroad at most every 24 hours the next time the user runs a command or `/status`. Supports one-time licenses and **recurring Gumroad memberships (monthly / yearly)**; `/unlock` and `/status` show which one the key is.
+- **Gumroad webhooks** (`POST /webhooks/gumroad`) for sale / renewal / refund / dispute / cancellation / subscription events, authenticated with `X-Gumroad-Signature` (Ping) or a shared-secret `?token=` on resource-subscription callback URLs, with an audit log. Refunds, disputes and `subscription_ended` revoke immediately; a `cancellation` request keeps access until the end of the paid period.
 - **Rate limiting**: max 10 commands per minute per `chat_id` (in-memory sliding window).
 - **Strict input validation** (rejects NaN, infinity, negatives, zero, and absurd values).
 - **Fast webhook acknowledgement**: Telegram updates get HTTP 200 immediately and are processed in a background task.
@@ -83,7 +83,7 @@ To receive real Telegram updates locally, expose port 8000 over HTTPS (e.g. ngro
 | `RENDER_EXTERNAL_URL` | Auto on Render | Public HTTPS base URL. Render sets this automatically; set it manually for tunnels/local testing. Used for startup `setWebhook` and `/setwebhook` (webhook URL = `<base>/telegram/webhook`). |
 | `GUMROAD_PRODUCT_ID` | Yes (for `/unlock`) | Product ID from Gumroad (shown in the license-key block on the product's Content tab). |
 | `GUMROAD_PRODUCT_PERMALINK` | Optional | Product URL or permalink slug used in upgrade messages. Full URL (`https://name.gumroad.com/l/slug`) or slug (`slug` → `https://gumroad.com/l/slug`). |
-| `GUMROAD_WEBHOOK_SECRET` | Strongly recommended | Gumroad Ping signing secret. When set, `POST /webhooks/gumroad` requires a valid `X-Gumroad-Signature`; when unset, unsigned pings are accepted with a warning and only refund/revocation events are trusted immediately (activations stay pending until Gumroad API verification). |
+| `GUMROAD_WEBHOOK_SECRET` | Strongly recommended | Gumroad Ping signing secret and webhook shared secret. When set, `POST /webhooks/gumroad` accepts either a valid `X-Gumroad-Signature: t=<unix>,v1=<hex>` header (Ping deliveries) or `?token=<secret>` in the URL (API resource-subscription callbacks, which Gumroad does not sign). When unset, unsigned events are accepted with a warning and only refund/revocation events apply immediately (activations stay pending until Gumroad API verification). |
 | `ADMIN_CHAT_ID` | Optional | Your numeric Telegram chat id. Enables the admin-only `/setwebhook` command. |
 | `DB_PATH` | Optional | SQLite file path (default `users.db`). |
 | `LOG_LEVEL` | Optional | `INFO` by default. |
@@ -116,20 +116,50 @@ No secret values are stored in `render.yaml` or anywhere in the repository.
 2. No polling is used — only the webhook. `setWebhook` runs automatically on app startup and can be re-run by an admin with `/setwebhook`.
 3. Update types requested: `message`.
 
-### Gumroad setup
+### Gumroad setup (monthly / yearly memberships)
 
-1. Create the product and set your price.
-2. **Required — turn on license keys.** In the Gumroad product editor enable **"Generate a unique license key per sale"** (Gumroad has moved this control between *Content → Customize the buyer's experience*, *Checkout* and *Settings* across dashboard versions — look for "license key" in the product editor). Without this toggle buyers never receive a key and `/unlock` cannot work. Enabling it also issues keys for earlier purchases of that product. Buyers find their key in the Gumroad receipt / library.
+Payments are collected by **Gumroad**, not by the bot — the bot only verifies license keys. For recurring monthly/yearly billing the Gumroad product must be a **Membership**; a one-time product will only ever charge once.
+
+1. **Create a Membership product.** Gumroad dashboard → **Products → New product → Membership**. Add your price and enable the **monthly** and/or **yearly** payment frequencies (Gumroad exposes these in the product's Tiers section; all tiers must offer the same frequency options). Gumroad handles renewals, receipts, cancellations and refunds.
+2. **Required — turn on license keys.** In the Gumroad product editor enable **"Generate a unique license key per sale"** (under *Content → Customize the buyer's experience*, *Checkout* or *Settings*, depending on Gumroad dashboard version). Without this toggle buyers never receive a key and `/unlock` cannot work. Enabling it also issues keys for earlier purchases. Buyers find their key in the Gumroad receipt / library.
 3. Copy the product's **Product ID** (shown in the license-key block on the product's Content tab) into `GUMROAD_PRODUCT_ID`. Optionally put the product URL or permalink slug into `GUMROAD_PRODUCT_PERMALINK` for upgrade links.
-4. Configure **Ping**: **Gumroad → Settings → Advanced → Ping** (https://gumroad.com/settings/advanced).
-   - **Ping URL:** `https://<your-service>.onrender.com/webhooks/gumroad`. The host must be the same service Render gives you in `RENDER_EXTERNAL_URL` and the path must be exactly `/webhooks/gumroad` (the bot's route is `POST /webhooks/gumroad`; there is no trailing-slash or alternate-path alias).
-   - Turn on **Ping signing** and copy the secret Gumroad shows into `GUMROAD_WEBHOOK_SECRET` (Render env var). The two values must match exactly. If you rotate the secret in Gumroad, update Render at the same time — while they differ every ping is rejected with HTTP 401.
-   - Accepted body formats: form-encoded Gumroad Pings (`resource_name=sale|refund|...` or legacy pings with no `resource_name`) and JSON resource notifications (`subscription_ended`, `subscription_updated`, `cancellation`, ...). Events for a different `product_id` are ignored.
-5. **Confirm the wiring after deploy:**
-   - In Gumroad's Ping settings use the test-ping button ("Send test ping to URL"). On success Render logs `Gumroad webhook sale applied: matched=0 trusted=True test=True` and the ping delivery shows HTTP 200. The row is also stored in the `webhook_events` table.
-   - `401` in Gumroad's delivery log + Render log `Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature` → the Ping signing secret does not match `GUMROAD_WEBHOOK_SECRET` (or signing is off on one side).
-   - `404` → wrong Ping URL/path. A `5xx` means the Render service itself is down or still cold-starting.
-6. Buyers unlock with `/unlock <LICENSE_KEY>`. The bot verifies the key via `POST https://api.gumroad.com/v2/licenses/verify` with `product_id`, `license_key` and `increment_uses_count=false`, and rejects refunded / cancelled / ended / disputed / wrong-product keys.
+4. **Ping signing (sales / renewals).** **Gumroad → Settings → Advanced → Ping** (https://gumroad.com/settings/advanced):
+   - **Ping URL:** `https://<your-service>.onrender.com/webhooks/gumroad`. The host must match `RENDER_EXTERNAL_URL` and the path must be exactly `/webhooks/gumroad` (there is no trailing-slash or alternate-path alias).
+   - Turn on **Ping signing** and copy the secret into Render as `GUMROAD_WEBHOOK_SECRET`. The two values must match exactly.
+   - Gumroad's Settings Ping endpoint delivers **`sale`** pings (initial purchase and recurring charges), signed with `X-Gumroad-Signature`.
+5. **Resource subscriptions (cancellations, ends, refunds, disputes).** Gumroad's API `resource_subscriptions` deliver the membership lifecycle events, and those callbacks are **not signed** with the Ping signing secret. Create an access token with `view_sales` scope (**Settings → Advanced → Applications → Generate access token**) and register the events with your secret as a `?token=` query parameter:
+   ```bash
+   export GUMROAD_ACCESS_TOKEN="..."                  # view_sales scope
+   export GUMROAD_TOKEN="<same value as GUMROAD_WEBHOOK_SECRET>"
+   BASE="https://<your-service>.onrender.com/webhooks/gumroad?token=$GUMROAD_TOKEN"
+   for ev in refund dispute dispute_won cancellation subscription_ended subscription_restarted subscription_updated; do
+     curl -sS -X PUT https://api.gumroad.com/v2/resource_subscriptions \
+       -d "access_token=$GUMROAD_ACCESS_TOKEN" \
+       -d "resource_name=$ev" \
+       --data-urlencode "post_url=$BASE"
+   done
+   ```
+   Each call returns `{"success": true, ...}`. List them with `GET /v2/resource_subscriptions?resource_name=refund&access_token=...`; remove one with `DELETE /v2/resource_subscriptions/<id>?access_token=...`. Callbacks to `?token=<GUMROAD_WEBHOOK_SECRET>` are accepted in constant time; a wrong/missing token gets 401. If you rotate `GUMROAD_WEBHOOK_SECRET` (in Gumroad and Render), re-register these subscriptions with the new token URL.
+   - Accepted body formats: form-encoded Gumroad pings/notifications and JSON resource notifications. Events whose `product_id` does not match `GUMROAD_PRODUCT_ID` are ignored.
+   - Without resource subscriptions the bot still works: `/size` and `/status` re-verify through Gumroad's license API at most once every 24h, so refunds/ends are caught within a day — but revocation is not instant. For instant revocation, register the resource subscriptions.
+6. **Confirm the wiring after deploy:**
+   - Gumroad Ping settings → **"Send test ping to URL"** → delivery shows HTTP 200, and Render logs `Gumroad webhook sale applied: matched=0 trusted=True test=True`. The row is stored in the `webhook_events` table.
+   - `401` + Render log `Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature/token` → the Ping signing secret does not match `GUMROAD_WEBHOOK_SECRET`, the `post_url` token is wrong, or signing is off on one side.
+   - `404` → wrong URL/path. A `5xx` means the Render service itself is down or still cold-starting.
+7. **How the bot treats each signal:**
+
+| Gumroad signal | Effect in the bot |
+| --- | --- |
+| `sale` (initial charge or renewal) | license active; a trusted ping refreshes `verified_at` |
+| `cancellation` (customer cancelled) | access **stays active** until the end of the paid period (`cancelled_at` is that future end date); only the audit/last event is updated |
+| `subscription_ended` | access revoked immediately (`status=cancelled`); `/status` shows FREE |
+| `subscription_restarted`, `subscription_updated`, `dispute_won` | access restored / refreshed |
+| `refund`, `dispute`, `chargeback` | access revoked immediately (`status=refunded` / `revoked`) |
+| verify API returns `subscription_cancelled_at`, `subscription_ended_at` or `subscription_failed_at` non-null | membership has ended; the next verification (on the next command after the 24h cache expires, at most ~24h later unless a webhook already revoked it) rejects the key and downgrades the chat to FREE |
+| verify API returns `recurrence: monthly` / `yearly` (+ `subscription_id`) | stored as `billing` and shown in `/unlock` and `/status` |
+
+   Gumroad documents the subscription cancellation/ended/failed timestamps as the membership **end** timestamps (not the cancellation-request time): they stay null through the paid period, so cancelled-but-still-paid members keep access until the period ends. Renewals keep the same license key; the bot re-verifies it every 24h and on every command after the cache expires, and each successful renewal resets those timestamps to null.
+8. Buyers unlock with `/unlock <LICENSE_KEY>`. The bot verifies the key via `POST https://api.gumroad.com/v2/licenses/verify` with `product_id`, `license_key` and `increment_uses_count=false`, rejecting refunded / ended / failed-payment / disputed / wrong-product keys. A valid membership key prints `Gumroad billing: monthly membership — Gumroad collects the recurring payments...` (or `yearly`) and `/status` prints `Billing: recurring Gumroad membership (billed monthly).` A one-time key prints `Gumroad billing: one-time purchase (not recurring)...` — an immediate check that your product really is a Membership.
 
 ---
 
@@ -232,7 +262,7 @@ Risk/lot-size calculator only. Not financial advice. Always verify with your bro
 /size 1.0850 1.0835   (4th call of the day)
 You've used all 3 free /size calculations for today (calendar day in WAT, UTC+1 — resets at midnight WAT).
 
-Unlock unlimited /size calculations with the paid plan:
+Unlock unlimited /size calculations with the paid plan (Gumroad membership — monthly or yearly):
 https://riskguard.gumroad.com/l/risk-guard
 
 Already subscribed? Re-run /unlock <LICENSE_KEY>.
@@ -278,14 +308,14 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 | `GET` | `/` | Small service info JSON. |
 | `POST` | `/telegram/webhook` | Telegram update. Requires header `X-Telegram-Bot-Api-Secret-Token: <TELEGRAM_WEBHOOK_SECRET>`; otherwise 401. Returns 200 immediately and processes in a background task. |
 | `POST` | `/telegram/webhook/{secret}` | Same, with the secret embedded in the path. |
-| `POST` | `/webhooks/gumroad` | Gumroad Ping / resource notifications (form-encoded or JSON). With `GUMROAD_WEBHOOK_SECRET` set, requires a valid `X-Gumroad-Signature: t=<unix>,v1=<hex>` header where `v1 = HMAC_SHA256(secret, "<t>." + raw_body)`; timestamps older/newer than 5 minutes are rejected (401). Returns `{"ok": true, "event": ..., "matched": N}`. |
+| `POST` | `/webhooks/gumroad` | Gumroad Ping / resource notifications (form-encoded or JSON). With `GUMROAD_WEBHOOK_SECRET` set, requires either a valid `X-Gumroad-Signature: t=<unix>,v1=<hex>` header (where `v1 = HMAC_SHA256(secret, "<t>." + raw_body)`; timestamps older/newer than 5 minutes are rejected) or `?token=<GUMROAD_WEBHOOK_SECRET>` in the URL (for unsigned API resource-subscription callbacks); otherwise 401. Returns `{"ok": true, "event": ..., "matched": N}`. Events: `sale`, `refund`, `cancellation`, `subscription_updated`, `subscription_ended`, `unknown`. |
 
 ---
 
 ## Security notes
 
 - Telegram webhook requests are validated in constant time against `TELEGRAM_WEBHOOK_SECRET`; if the secret is unset, every webhook request is rejected (the bot stays silent rather than accepting unauthenticated updates).
-- Gumroad webhook signatures use constant-time comparison and support multiple `v1` signatures during secret rotation.
+- Gumroad webhook authentication uses constant-time comparison: Ping deliveries are checked against `X-Gumroad-Signature` (multiple `v1` signatures supported during secret rotation), and unsigned resource-subscription callbacks against the `?token=<GUMROAD_WEBHOOK_SECRET>` query parameter. Treat the `post_url` (and its token) as a secret; it can appear in Render/Gumroad request logs.
 - License keys, emails, bot tokens and webhook secrets are never logged or echoed in bot replies; Telegram API URLs (which embed the token) are never logged.
 - No credentials, tokens, `.env` files, or SQLite databases are committed to the repository (see `.gitignore`).
 - State changes use SQLite transactions; quota consumption, P&L updates and license changes are atomic and safe across concurrent background tasks in the single process.
@@ -296,7 +326,7 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 
 - **Ephemeral storage on Render free tier**: see *Persistence, restarts and Render's free tier* above. Committed SQLite state survives process restarts while the file exists, but a free-tier spin-down/redeploy can wipe it — users then lose `/setup` state, P&L, free-quota counters and stored unlocks. Paid users re-run `/unlock <LICENSE_KEY>` (key in their Gumroad receipt) to restore access.
 - **Single instance only**: SQLite and the in-memory rate limiter assume one process/instance. Do not scale horizontally without moving state to a shared store.
-- **Render free spin-down / cold starts**: Free services sleep after inactivity; the first request (including Telegram webhooks) may take tens of seconds to wake. Telegram retries deliveries, but very slow cold starts can delay replies.
+- **Render free spin-down / cold starts**: Free services sleep after inactivity; the first request (including Telegram and Gumroad webhooks) may take tens of seconds to wake. Telegram retries deliveries, but very slow cold starts can delay replies. Gumroad expects a 2xx response within ~5 seconds and drops deliveries after its limited retries, so a sleeping free instance can miss `cancellation`/`subscription_ended`/`refund` callbacks; the 24h license re-verification still catches them on the user's next command. Use an always-on instance (and/or a `/health` uptime ping) if instant revocation matters.
 - **Daily reset is manual**: `/resetday` must be sent at the start of a trading day (or call `/setup` again). The bot does not auto-reset daily P/L at midnight.
 - **Pip assumptions — and how to override them**: `/size` defaults to `pip_size = 0.0001` price units and `pip_value_per_lot = $10` per standard lot per pip. That only fits **USD-quoted major pairs** (EURUSD, GBPUSD, AUDUSD, …). For everything else pass the two optional arguments: `/size <entry> <stop> <pip_value_per_lot> <pip_size>`.
   - JPY pair example (USDJPY 150.00 → 149.50, $6.70 per pip per lot): `/size 150.00 149.50 6.7 0.01` → 50 pips, risk $100.00, **0.29 lots**.
@@ -306,8 +336,9 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 - **Drawdown** is tracked from the running peak of the equity recorded via `/pnl`; it is not broker-side live equity. Trailing vs. static drawdown rules differ per prop firm — verify yours.
 - **Manual P/L only**: trades are not imported from a broker/exchange; the user must log results with `/pnl`.
 - **Webhook delivery is at-least-once and can arrive out of order**: handlers are idempotent (re-applying a refund or sale yields the same license state, with last event winning), and duplicate Telegram updates simply re-run the command (a duplicate `/size` would consume quota).
-- **Cancellations end paid access immediately**: subscription end/cancellation events downgrade the chat to FREE; if the subscription restarts, use `/unlock` again or let a `subscription_restarted`/`subscription_updated` ping re-activate it.
-- **Unsigned Gumroad events**: when `GUMROAD_WEBHOOK_SECRET` is not set, activation events are stored unverified (`verified_at` empty) and never grant paid access until the next command re-verifies through the Gumroad API.
+- **Subscription cancellation vs. end**: a `cancellation` request keeps paid access until the end of the paid period; `subscription_ended`, refunds and disputes downgrade the chat to FREE immediately when the webhook arrives. If the webhook is missed, the downgrade happens on the next Gumroad re-verification (at most ~24h after the last check). If a membership restarts, a `subscription_restarted` / `subscription_updated` event or `/unlock <LICENSE_KEY>` restores access.
+- **Unsigned Gumroad events**: when `GUMROAD_WEBHOOK_SECRET` is not set, activation events are stored unverified (`verified_at` empty) and never grant paid access until the next command re-verifies through the Gumroad API. Resource-subscription callbacks authenticate with `?token=<GUMROAD_WEBHOOK_SECRET>` when the secret is set.
+- **Subscription billing is read from Gumroad**: the bot does not charge cards or manage plans; `/unlock` and `/status` report the `recurrence` Gumroad returns. Refunds are treated as full revocations even if Gumroad labels a refund as partial.
 - **Chat-level state**: `/setup`, P&L, drawdown tracking, free quota and licenses are keyed by Telegram `chat_id`. In group chats every member shares the same account, quota and license — the bot is intended for private chats.
 - **Telegram command scope**: only `message` updates with text are processed; edited messages and non-text updates are acknowledged and ignored.
 - **Absurd sizing inputs are rejected**: a calculated raw position above `1e15` lots/units (e.g. a `1e-300` pip value or a near-zero price difference) returns a validation error instead of an unusable number.
@@ -316,7 +347,7 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 
 ## Tests
 
-306 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), rate limiting, admin `/setwebhook`, Gumroad payload/signature/event handling, FastAPI routes, persistence across app restarts / simulated crashes / wiped disks (`tests/test_persistence.py`), and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
+333 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), monthly/yearly membership billing, cancellation-vs-end webhook semantics, rate limiting, admin `/setwebhook`, Gumroad payload/signature/token/event handling, FastAPI routes, persistence across app restarts / simulated crashes / wiped disks (`tests/test_persistence.py`), and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
 
 ```bash
 python -m pytest

@@ -184,8 +184,19 @@ def create_app(
         trusted = False
 
         if secret:
-            if not verify_webhook_signature(raw_body, signature, secret):
-                log.warning("Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature")
+            # Ping deliveries are signed with X-Gumroad-Signature. API resource
+            # subscription callbacks (refund, cancellation, subscription_*) are
+            # not signed by Gumroad, so they authenticate with a ?token=<secret>
+            # query parameter on the post_url instead.
+            signature_ok = verify_webhook_signature(raw_body, signature, secret)
+            token = request.query_params.get("token")
+            token_ok = bool(token) and hmac.compare_digest(
+                token.encode("utf-8"), secret.encode("utf-8")
+            )
+            if not (signature_ok or token_ok):
+                log.warning(
+                    "Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature/token"
+                )
                 raise HTTPException(status_code=401, detail="Invalid signature")
             trusted = True
         else:

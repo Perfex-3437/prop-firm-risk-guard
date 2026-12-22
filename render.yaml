@@ -18,7 +18,8 @@ services:
       # Optional: full product URL or permalink slug used in upgrade messages.
       - key: GUMROAD_PRODUCT_PERMALINK
         sync: false
-      # Optional but strongly recommended: Gumroad Ping signing secret.
+      # Strongly recommended: Gumroad Ping signing secret; also the ?token= value
+      # for resource-subscription callbacks (refund/cancellation/subscription_*).
       - key: GUMROAD_WEBHOOK_SECRET
         sync: false
       # Non-secret defaults. RENDER_EXTERNAL_URL is provided automatically by Render.

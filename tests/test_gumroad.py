@@ -70,6 +70,48 @@ class TestEvaluateLicensePayload:
         del payload["purchase"]["product_id"]
         assert evaluate_license_payload(payload, TEST_PRODUCT_ID).valid is True
 
+    def test_valid_one_time_purchase_has_no_recurrence(self):
+        result = evaluate_license_payload(make_payload(), TEST_PRODUCT_ID)
+        assert result.is_subscription is False
+        assert result.recurrence is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [("monthly", "monthly"), ("yearly", "yearly"), ("Monthly", "monthly"), (" every_2_months ", "every_2_months")]
+    )
+    def test_valid_membership_reports_recurrence(self, raw, expected):
+        result = evaluate_license_payload(
+            make_payload(recurrence=raw, subscription_id="sub_123"), TEST_PRODUCT_ID
+        )
+        assert result.valid is True
+        assert result.is_subscription is True
+        assert result.recurrence == expected
+
+    def test_membership_without_recurrence_is_still_a_subscription(self):
+        result = evaluate_license_payload(
+            make_payload(subscription_id="sub_123"), TEST_PRODUCT_ID
+        )
+        assert result.valid is True
+        assert result.is_subscription is True
+        assert result.recurrence is None
+
+    @pytest.mark.parametrize("bad", [123, "", "monthly; drop table", "x" * 40, None, ["monthly"]])
+    def test_malformed_recurrence_is_ignored(self, bad):
+        result = evaluate_license_payload(make_payload(recurrence=bad), TEST_PRODUCT_ID)
+        assert result.valid is True
+        assert result.recurrence is None
+
+    def test_membership_end_timestamps_stay_rejected(self):
+        for field, code in (
+            ("subscription_cancelled_at", "cancelled"),
+            ("subscription_ended_at", "ended"),
+            ("subscription_failed_at", "failed_payment"),
+        ):
+            result = evaluate_license_payload(
+                make_payload(subscription_id="sub_123", recurrence="monthly", **{field: "2027-01-22T00:00:00Z"}),
+                TEST_PRODUCT_ID,
+            )
+            assert (result.valid, result.code) == (False, code)
+
     def test_valid_when_product_check_not_configured(self):
         result = evaluate_license_payload(make_payload(product_id="anything"), "")
         assert result.valid is True
@@ -439,14 +481,17 @@ class TestClassifyGumroadEvent:
         )
         assert event.event == "subscription_updated"
 
-    def test_subscription_updated_with_cancelled_flag_ends_access(self):
+    def test_subscription_updated_with_cancelled_flag_is_only_a_cancellation(self):
+        # A cancellation flag means the subscriber asked to cancel; Gumroad
+        # keeps access active until the end of the paid period.
         event = classify_gumroad_event(
             {"resource_name": "subscription_updated", "license_key": "KEY-1", "cancelled": "true"},
             TEST_PRODUCT_ID,
         )
-        assert event.event == "subscription_ended"
+        assert event.event == "cancellation"
 
-    def test_subscription_updated_with_cancelled_timestamp_ends_access(self):
+    def test_subscription_cancelled_at_end_timestamp_ends_access(self):
+        # In the verify API, subscription_cancelled_at is the membership END time.
         event = classify_gumroad_event(
             {
                 "resource_name": "subscription_updated",
@@ -470,18 +515,78 @@ class TestClassifyGumroadEvent:
         )
         assert event.event == "subscription_updated"
 
-    def test_cancellation_event_ends_access(self):
+    def test_cancellation_event_keeps_access_until_period_end(self):
         event = classify_gumroad_event(
-            {"resource_name": "cancellation", "license_key": "KEY-1", "cancelled": True}, TEST_PRODUCT_ID
+            {
+                "resource_name": "cancellation",
+                "license_key": "KEY-1",
+                "subscription_id": "sub_123",
+                "recurrence": "monthly",
+                "cancelled": "true",
+                "cancelled_at": "2027-01-22T00:00:00Z",
+                "cancelled_by_buyer": "true",
+            },
+            TEST_PRODUCT_ID,
+        )
+        assert event.event == "cancellation"
+        assert event.recurrence == "monthly"
+        assert event.billing == "monthly"
+
+    def test_subscription_ended_with_cancelled_reason_revokes(self):
+        event = classify_gumroad_event(
+            {
+                "resource_name": "subscription_ended",
+                "license_key": "KEY-1",
+                "user_email": "sub@example.com",
+                "ended_at": "2027-01-22T00:00:00Z",
+                "ended_reason": "cancelled",
+                "recurrence": "yearly",
+                "subscription_id": "sub_123",
+            },
+            TEST_PRODUCT_ID,
         )
         assert event.event == "subscription_ended"
+        assert event.billing == "yearly"
+
+    def test_sale_ping_billing_type(self):
+        one_time = classify_gumroad_event(
+            {"resource_name": "sale", "license_key": "K", "refunded": "false"}
+        )
+        assert one_time.event == "sale"
+        assert one_time.billing == "one_time"
+
+        membership = classify_gumroad_event(
+            {
+                "resource_name": "sale",
+                "license_key": "K",
+                "refunded": "false",
+                "subscription_id": "sub_1",
+                "recurrence": "yearly",
+                "is_recurring_charge": "true",
+            }
+        )
+        assert membership.event == "sale"
+        assert membership.billing == "yearly"
+        assert membership.recurrence == "yearly"
+
+        membership_no_interval = classify_gumroad_event(
+            {"resource_name": "sale", "license_key": "K", "subscription_id": "sub_1"}
+        )
+        assert membership_no_interval.billing == "subscription"
 
     def test_subscription_restarted_restores_access(self):
         event = classify_gumroad_event(
-            {"resource_name": "subscription_restarted", "license_key": "KEY-1", "restarted_at": "2026-12-01"},
+            {
+                "resource_name": "subscription_restarted",
+                "license_key": "KEY-1",
+                "subscription_id": "sub_123",
+                "recurrence": "yearly",
+                "restarted_at": "2026-12-01",
+            },
             TEST_PRODUCT_ID,
         )
         assert event.event == "subscription_updated"
+        assert event.billing == "yearly"
 
     def test_dispute_and_chargeback_revoke_and_dispute_won_restores(self):
         assert classify_gumroad_event({"resource_name": "dispute", "license_key": "K"}).event == "refund"
@@ -498,6 +603,8 @@ class TestClassifyGumroadEvent:
             ({"event": "subscription_updated", "license_key": "K"}, "subscription_updated"),
             ({"event": "subscription_ended", "license_key": "K"}, "subscription_ended"),
             ({"event": "subscription.ended", "license_key": "K"}, "subscription_ended"),
+            ({"event": "cancellation", "license_key": "K"}, "cancellation"),
+            ({"event": "subscription.cancelled", "license_key": "K"}, "cancellation"),
             ({"resource_name": "payout", "license_key": "K"}, "unknown"),
             ({}, "unknown"),
             ({"email": "nobody@example.com"}, "unknown"),
