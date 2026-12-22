@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: prop-firm-risk-guard
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # Required secrets: fill in the Render dashboard (sync: false = never stored in git).
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: GUMROAD_PRODUCT_ID
+        sync: false
+      # Optional: full product URL or permalink slug used in upgrade messages.
+      - key: GUMROAD_PRODUCT_PERMALINK
+        sync: false
+      # Optional but strongly recommended: Gumroad Ping signing secret.
+      - key: GUMROAD_WEBHOOK_SECRET
+        sync: false
+      # Non-secret defaults. RENDER_EXTERNAL_URL is provided automatically by Render.
+      - key: DB_PATH
+        value: users.db
+      - key: LOG_LEVEL
+        value: INFO
