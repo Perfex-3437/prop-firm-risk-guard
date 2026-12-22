@@ -135,7 +135,7 @@ No secret values are stored in `render.yaml` or anywhere in the repository.
 | `/size <entry> <stop> [pip_value_per_lot] [pip_size]` | Forex sizing + guard check. Defaults: pip value `$10` per lot, pip size `0.0001` (e.g. JPY pairs: `/size 150.00 149.50 6.7 0.01`). In crypto mode the syntax is `/size <entry> <stop>`. |
 | `/pnl <amount>` | Log closed-trade P/L (`-` loss, `+` profit). Fires 80% warnings / 100% stops for daily loss and max drawdown. |
 | `/resetday` | Manual new-day reset: daily P/L → 0; equity, peak and drawdown tracking are kept. |
-| `/status` | Balance, risk %, limits, remaining buffers, P/L, drawdown, plan, quota / license state. |
+| `/status` | Balance, risk %, limits, remaining buffers, P/L, drawdown, any active guardrail alerts (80% warning / 100% stop), plan, quota / license state. |
 | `/unlock <LICENSE_KEY>` | Verify a Gumroad license key and unlock unlimited `/size` usage for this chat. |
 | `/setwebhook` | Admin only (`ADMIN_CHAT_ID`): re-register the Telegram webhook. |
 
@@ -145,7 +145,7 @@ No secret values are stored in `render.yaml` or anywhere in the repository.
 - Only successful calculations consume quota. Syntax errors, missing setup, invalid numbers, and over-quota attempts do not. A valid calculation that is **blocked by the risk guard still consumes quota** (the sizing work was done).
 - The 4th call returns a friendly upgrade message with the Gumroad link and a note to re-run `/unlock <LICENSE_KEY>`; paid users get unlimited calculations.
 - Rate limit: at most **10 commands per minute per chat_id** (all commands count, including invalid ones). Excess commands receive a retry hint and consume nothing.
-- License re-verification: active licenses are re-checked against Gumroad only when older than 24 hours, triggered lazily on the next command that touches access (`/size`, `/pnl`, `/resetday`, `/status`). Valid → timestamp refreshed. Transient Gumroad/network errors → existing access is kept and retried on the next command. Definitive rejection (refunded, cancelled, ended, failed payment, invalid key, product mismatch, dispute/chargeback) → downgraded to FREE with a notice in the reply.
+- License re-verification: active licenses are re-checked against Gumroad only when older than 24 hours, triggered lazily on the next command that touches access (`/size`, `/pnl`, `/resetday`, `/status`). Valid → timestamp refreshed. Transient Gumroad/network errors → existing access is kept (for licenses verified earlier) and retried on the next command; an activation that has never been verified stays on FREE until Gumroad confirms it. Definitive rejection (refunded, cancelled, ended, failed payment, invalid key, product mismatch, dispute/chargeback) → downgraded to FREE with a notice in the reply.
 
 ### Example session (acceptance flow)
 
@@ -253,13 +253,15 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 - **Webhook delivery is at-least-once and can arrive out of order**: handlers are idempotent (re-applying a refund or sale yields the same license state, with last event winning), and duplicate Telegram updates simply re-run the command (a duplicate `/size` would consume quota).
 - **Cancellations end paid access immediately**: subscription end/cancellation events downgrade the chat to FREE; if the subscription restarts, use `/unlock` again or let a `subscription_restarted`/`subscription_updated` ping re-activate it.
 - **Unsigned Gumroad events**: when `GUMROAD_WEBHOOK_SECRET` is not set, activation events are stored unverified (`verified_at` empty) and never grant paid access until the next command re-verifies through the Gumroad API.
+- **Chat-level state**: `/setup`, P&L, drawdown tracking, free quota and licenses are keyed by Telegram `chat_id`. In group chats every member shares the same account, quota and license — the bot is intended for private chats.
 - **Telegram command scope**: only `message` updates with text are processed; edited messages and non-text updates are acknowledged and ignored.
+- **Absurd sizing inputs are rejected**: a calculated raw position above `1e15` lots/units (e.g. a `1e-300` pip value or a near-zero price difference) returns a validation error instead of an unusable number.
 
 ---
 
 ## Tests
 
-293 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure), rate limiting, admin `/setwebhook`, Gumroad payload/signature/event handling, FastAPI routes, and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
+301 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), rate limiting, admin `/setwebhook`, Gumroad payload/signature/event handling, FastAPI routes, and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
 
 ```bash
 python -m pytest

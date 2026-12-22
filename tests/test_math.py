@@ -115,6 +115,11 @@ class TestForexSizing:
         with pytest.raises(InputError):
             calculate_forex_size(10000, 1, 1.0850, 1.0835, pip_size=0)
 
+    def test_absurdly_small_pip_value_is_rejected_instead_of_crashing(self):
+        # A 1e-300 pip value would imply an ~infinitely large lot size; reject it cleanly.
+        with pytest.raises(InputError, match="too large"):
+            calculate_forex_size(10000, 1, 1.0850, 1.0835, pip_value_per_lot=1e-300)
+
 
 # ---------------------------------------------------------------------------
 # Crypto sizing
@@ -175,6 +180,22 @@ class TestCryptoSizing:
     def test_invalid_step_rejected(self, bad_step):
         with pytest.raises(InputError):
             calculate_crypto_size(10000, 1, 50000, 49000, step=bad_step)
+
+    def test_absurdly_small_price_difference_is_rejected_instead_of_crashing(self):
+        with pytest.raises(InputError, match="too large"):
+            calculate_crypto_size(10000, 1, 1e-300, 2e-300)
+
+    def test_oversized_quantity_is_rejected(self):
+        # Risk $1e12 over a 1e-4 move would be 1e16 units: beyond the sanity cap.
+        with pytest.raises(InputError, match="too large"):
+            calculate_crypto_size(1e12, 100, 1e6, 1e6 - 1e-4)
+
+    def test_quantity_at_the_cap_still_formats(self):
+        result = calculate_crypto_size(100, 100, 1e-13, 2e-13)  # 100 / 1e-13 = 1e15 units
+        assert result.raw_size == pytest.approx(1e15)
+        assert result.size == pytest.approx(1e15)
+        assert result.below_minimum is False
+        assert format_quantity(result.size, result.step) == "1000000000000000.000000"
 
 
 # ---------------------------------------------------------------------------

@@ -276,6 +276,7 @@ class TestSize:
             ("/size 1.0850 1.0850", "Entry and stop must be different"),
             ("/size 1.0850 1.0835 0", "Pip value per lot must be greater than 0"),
             ("/size 1.0850 1.0835 10 0", "Pip size must be greater than 0"),
+            ("/size 1.0850 1.0835 1e-300", "Calculated position size is too large"),
             ("/size nan 1.0835", "Entry must be a number"),
         ]
         for command, expected in cases:
@@ -304,6 +305,12 @@ class TestSize:
         env.send("/setup 10000 1 500 1000 crypto")
         reply = env.send("/size 50000 49000 0.01")
         assert "Usage (crypto)" in reply
+
+    def test_absurd_crypto_inputs_are_rejected_cleanly_and_do_not_consume_quota(self, env):
+        env.send("/setup 10000 1 500 1000 crypto")
+        reply = env.send("/size 1e-300 2e-300")
+        assert "Could not calculate position size: Calculated position size is too large." in reply
+        assert env.db.get_usage(CHAT_ID, wat_day_key(env.clock.now)) == 0
 
     def test_blocked_when_risk_exceeds_remaining_daily_buffer(self, env):
         env.send("/setup 10000 1 500 1000 forex")
@@ -593,6 +600,24 @@ class TestStatus:
         assert TEST_PRODUCT_URL in reply
         assert "/unlock <LICENSE_KEY>" in reply
         assert "ephemeral SQLite DB" in reply
+
+    def test_status_shows_guardrail_alerts_when_limits_are_hit(self, env):
+        env.send("/setup 10000 1 500 1000 forex")
+        env.send("/pnl -400")
+        warn = env.send("/status")
+        assert "Guardrail alerts:" in warn
+        assert "WARNING: Daily loss is at 80%+" in warn
+        assert "STOP:" not in warn
+
+        env.send("/pnl -100")
+        stop = env.send("/status")
+        assert "Guardrail alerts:" in stop
+        assert "STOP: Daily loss limit breached — stop trading today." in stop
+
+    def test_status_has_no_alert_section_when_healthy(self, env):
+        env.send("/setup 10000 1 500 1000 forex")
+        reply = env.send("/status")
+        assert "Guardrail alerts" not in reply
 
     def test_status_paid_plan_fields(self, env):
         env.send("/setup 10000 1 500 1000 forex")
@@ -1020,6 +1045,37 @@ class TestGumroadEvents:
         licence = env.db.get_license(CHAT_ID)
         assert licence.status == "active"
         assert licence.verified_at == "2026-12-22T10:00:00+00:00"
+
+    def test_pending_untrusted_activation_never_grants_access_during_outage(self, env):
+        self._unlocked(env)
+        env.bot.handle_gumroad_event(
+            GumroadEvent(event="refund", license_key="VALID-TEST-KEY"), trusted=True
+        )
+        env.bot.handle_gumroad_event(
+            GumroadEvent(event="sale", license_key="VALID-TEST-KEY"), trusted=False
+        )
+        assert env.db.get_license(CHAT_ID).status == "active"
+        assert env.db.get_license(CHAT_ID).verified_at is None
+
+        # Gumroad is unreachable: the pending activation must not unlock paid features.
+        env.gumroad.set_result(
+            "VALID-TEST-KEY",
+            LicenseResult(False, "network_error", "Gumroad could not be reached. Please try again shortly.", retryable=True),
+        )
+        reply = env.send("/size 1.0850 1.0835")
+        assert "TRADE ALLOWED" in reply
+        assert "Free plan: 2 of 3 /size calculations left today" in reply
+        assert "Your paid access is pending Gumroad verification" in reply
+        assert "You remain on the FREE plan" in reply
+        assert "Paid plan: unlimited" not in reply
+        assert env.db.get_license(CHAT_ID).verified_at is None
+
+        # Once Gumroad responds with a valid license, paid access is granted.
+        env.gumroad.set_valid("VALID-TEST-KEY", "paid@example.com")
+        reply = env.send("/size 1.0850 1.0835")
+        assert "Paid plan: unlimited /size calculations." in reply
+        assert "pending Gumroad verification" not in reply
+        assert env.db.get_license(CHAT_ID).verified_at == "2026-12-22T10:00:00+00:00"
 
     def test_subscription_updated_events(self, env):
         self._unlocked(env)

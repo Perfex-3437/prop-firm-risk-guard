@@ -504,6 +504,21 @@ class RiskGuardBot:
             return None, True
 
         if result.retryable:
+            if row.verified_at is None:
+                # Activated by an unsigned webhook and never verified with Gumroad:
+                # a transient failure must not grant paid access.
+                log.warning(
+                    "Pending license activation could not be verified for chat_id=%s (%s)",
+                    chat_id,
+                    result.code,
+                )
+                notice = (
+                    "Your paid access is pending Gumroad verification, which could not be "
+                    f"completed right now. {result.message} You remain on the FREE plan "
+                    f"({self.settings.free_daily_limit} /size calculations per day) until "
+                    "verification succeeds; try again shortly or re-run /unlock <LICENSE_KEY>."
+                )
+                return notice, False
             log.warning(
                 "License re-verification deferred for chat_id=%s (%s)", chat_id, result.code
             )
@@ -920,6 +935,17 @@ class RiskGuardBot:
                     f"{dd_used:.1f}% of the {format_money(user.max_drawdown)} max drawdown limit)",
                 ]
             )
+            alerts = evaluate_alerts(
+                user.daily_pnl,
+                user.daily_loss_limit,
+                user.peak_equity,
+                user.current_equity,
+                user.max_drawdown,
+            )
+            if alerts.messages:
+                lines.append("")
+                lines.append("Guardrail alerts:")
+                lines.extend(alerts.messages)
 
         if paid and licence is not None:
             verified = parse_utc(licence.verified_at)

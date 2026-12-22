@@ -33,6 +33,9 @@ MAX_PIP_SIZE = 100.0
 MIN_PIP_SIZE = 1e-8
 MAX_CRYPTO_STEP = 1e6
 MIN_CRYPTO_STEP = 1e-8
+# Sanity cap on a raw position size (lots or units). Anything larger comes from
+# absurd inputs (e.g. a 1e-300 pip value) and would overflow display math.
+MAX_POSITION_SIZE = 1e15
 
 MODES = ("forex", "crypto")
 FOREX_LOT_STEP = 0.01
@@ -152,9 +155,12 @@ def step_decimals(step: float) -> int:
 def format_quantity(value: float, step: float) -> str:
     """Format lots/qty padded to the precision implied by ``step``."""
     decimals = min(step_decimals(step), 18)
+    dec = Decimal(str(value))
+    if not dec.is_finite():
+        return str(value)
     with localcontext() as ctx:
-        ctx.prec = 80
-        dec = Decimal(str(value)).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_DOWN)
+        ctx.prec = max(80, abs(dec.adjusted()) + decimals + 10)
+        dec = dec.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_DOWN)
         return format(dec, "f")
 
 
@@ -340,6 +346,11 @@ def calculate_forex_size(
         risk_amount = d_balance * d_risk_pct / Decimal(100)
         stop_pips = abs(_dec(entry) - _dec(stop)) / _dec(pip_size)
         raw_lots = risk_amount / (stop_pips * _dec(pip_value_per_lot))
+        if raw_lots > Decimal(str(MAX_POSITION_SIZE)):
+            raise InputError(
+                "Calculated position size is too large. Check the pip value per lot, pip size "
+                "and entry/stop distance."
+            )
         step_dec = _dec(lot_step)
         lots = _round_down(raw_lots, step_dec)
         below_minimum = lots < step_dec or lots <= 0
@@ -397,6 +408,11 @@ def calculate_crypto_size(
         risk_amount = d_balance * d_risk_pct / Decimal(100)
         stop_distance = abs(_dec(entry) - _dec(stop))
         raw_qty = risk_amount / stop_distance
+        if raw_qty > Decimal(str(MAX_POSITION_SIZE)):
+            raise InputError(
+                "Calculated position size is too large. Check the entry/stop distance or use "
+                "a larger step."
+            )
         step_dec = _dec(step)
         qty = _round_down(raw_qty, step_dec)
         below_minimum = qty < step_dec or qty <= 0
