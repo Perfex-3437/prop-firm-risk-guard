@@ -22,6 +22,16 @@ services:
       - key: GUMROAD_WEBHOOK_SECRET
         sync: false
       # Non-secret defaults. RENDER_EXTERNAL_URL is provided automatically by Render.
+      # Persistence: the free plan has an EPHEMERAL filesystem, so users.db (users,
+      # P&L state, free-tier counts, stored license unlocks) is wiped on
+      # restart/redeploy; paid users re-run /unlock with their Gumroad key.
+      # Before taking payments, either accept that or move to a paid instance
+      # with a persistent disk. To do the latter, add to this service:
+      #   disk:
+      #     name: riskguard-data
+      #     mountPath: /var/data
+      #     sizeGB: 1
+      # and change DB_PATH below to /var/data/users.db.
       - key: DB_PATH
         value: users.db
       - key: LOG_LEVEL

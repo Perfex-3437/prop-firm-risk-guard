@@ -118,10 +118,62 @@ No secret values are stored in `render.yaml` or anywhere in the repository.
 
 ### Gumroad setup
 
-1. Create the product; copy its **Product ID** into `GUMROAD_PRODUCT_ID` and its URL/slug into `GUMROAD_PRODUCT_PERMALINK`.
-2. Optionally enable license keys (or subscriptions) so each buyer gets a key.
-3. In Gumroad: **Settings → Advanced → Ping** (or per-product webhooks), set the URL to `https://<your-service>.onrender.com/webhooks/gumroad` and copy the signing secret into `GUMROAD_WEBHOOK_SECRET`.
-4. Buyers unlock with `/unlock <LICENSE_KEY>`. The bot verifies the key via `POST https://api.gumroad.com/v2/licenses/verify` with `product_id`, `license_key` and `increment_uses_count=false`.
+1. Create the product and set your price.
+2. **Required — turn on license keys.** In the Gumroad product editor enable **"Generate a unique license key per sale"** (Gumroad has moved this control between *Content → Customize the buyer's experience*, *Checkout* and *Settings* across dashboard versions — look for "license key" in the product editor). Without this toggle buyers never receive a key and `/unlock` cannot work. Enabling it also issues keys for earlier purchases of that product. Buyers find their key in the Gumroad receipt / library.
+3. Copy the product's **Product ID** (shown in the license-key block on the product's Content tab) into `GUMROAD_PRODUCT_ID`. Optionally put the product URL or permalink slug into `GUMROAD_PRODUCT_PERMALINK` for upgrade links.
+4. Configure **Ping**: **Gumroad → Settings → Advanced → Ping** (https://gumroad.com/settings/advanced).
+   - **Ping URL:** `https://<your-service>.onrender.com/webhooks/gumroad`. The host must be the same service Render gives you in `RENDER_EXTERNAL_URL` and the path must be exactly `/webhooks/gumroad` (the bot's route is `POST /webhooks/gumroad`; there is no trailing-slash or alternate-path alias).
+   - Turn on **Ping signing** and copy the secret Gumroad shows into `GUMROAD_WEBHOOK_SECRET` (Render env var). The two values must match exactly. If you rotate the secret in Gumroad, update Render at the same time — while they differ every ping is rejected with HTTP 401.
+   - Accepted body formats: form-encoded Gumroad Pings (`resource_name=sale|refund|...` or legacy pings with no `resource_name`) and JSON resource notifications (`subscription_ended`, `subscription_updated`, `cancellation`, ...). Events for a different `product_id` are ignored.
+5. **Confirm the wiring after deploy:**
+   - In Gumroad's Ping settings use the test-ping button ("Send test ping to URL"). On success Render logs `Gumroad webhook sale applied: matched=0 trusted=True test=True` and the ping delivery shows HTTP 200. The row is also stored in the `webhook_events` table.
+   - `401` in Gumroad's delivery log + Render log `Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature` → the Ping signing secret does not match `GUMROAD_WEBHOOK_SECRET` (or signing is off on one side).
+   - `404` → wrong Ping URL/path. A `5xx` means the Render service itself is down or still cold-starting.
+6. Buyers unlock with `/unlock <LICENSE_KEY>`. The bot verifies the key via `POST https://api.gumroad.com/v2/licenses/verify` with `product_id`, `license_key` and `increment_uses_count=false`, and rejects refunded / cancelled / ended / disputed / wrong-product keys.
+
+---
+
+### Persistence, restarts and Render's free tier (read before taking payments)
+
+Everything the bot remembers — `/setup` rules, daily P/L, peak equity/drawdown, free-tier daily counters, license unlocks and the webhook audit log — lives in one SQLite file at `DB_PATH` (default `users.db`). Every change is committed in its own transaction, so it survives a normal process restart or crash **as long as the file still exists** (covered by `tests/test_persistence.py`).
+
+Render's **free** web-service plan, however, uses an **ephemeral filesystem** and spins instances down when idle. On restart, redeploy, spin-down replacement or any manual restart, files written locally — including `users.db` — can be wiped. Render's exact policy can change and is outside this repo's control (this project has not verified Render's current terms); assume the free-tier database is disposable:
+
+| After a wipe / respin | Effect |
+| --- | --- |
+| `/setup` rules, P&L, drawdown and reset state | Lost — users run `/setup` again. |
+| Free-tier `/size` counts | Reset (fresh counter for that chat). |
+| Paid license | The stored unlock is gone, so `/status` shows FREE; the user re-runs `/unlock <LICENSE_KEY>` with the key from their Gumroad receipt and paid access is restored after Gumroad re-verifies the key (still valid unless refunded/cancelled). |
+| Webhook audit log | Lost. |
+
+The bot tells paid users about this in `/start`, `/unlock` and `/status`, and re-unlocking works at any time.
+
+**Before you take payments, pick one:**
+
+1. **Accept the free-tier trade-off** — paid users may need to re-run `/unlock <LICENSE_KEY>` after a wipe. Nothing else is required; license verification always goes back to Gumroad.
+2. **Persistent disk on a paid Render instance (recommended for paid use)** — Render persistent disks are not available on the free instance type. On a paid instance, add a disk to the service and point `DB_PATH` at the mount:
+   ```yaml
+   services:
+     - type: web
+       name: prop-firm-risk-guard
+       runtime: python
+       plan: starter            # any paid instance type
+       buildCommand: pip install -r requirements.txt
+       startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+       healthCheckPath: /health
+       disk:
+         name: riskguard-data
+         mountPath: /var/data
+         sizeGB: 1
+       envVars:
+         - key: DB_PATH
+           value: /var/data/users.db
+         # ...the same secret env vars as render.yaml
+   ```
+   Keep a single instance (SQLite + in-memory rate limiter).
+3. **Move to an external database** — replace the small storage layer in `db.py` (`users`, `licenses`, `usage`, `webhook_events`) with Postgres or another managed database and update `app.py`/`bot.py` construction accordingly. The SQL schema in `db.py` maps 1:1 to tables if you want to keep the same queries.
+
+Optional mitigation for idle spin-down (both free and paid): have an external uptime monitor request `GET /health` every 5–10 minutes. That reduces cold starts and may reduce spin-downs, but it does **not** make the filesystem persistent.
 
 ---
 
@@ -242,11 +294,14 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 
 ## Known limitations and operational notes
 
-- **Ephemeral storage on Render free tier**: Render's free web services have an ephemeral filesystem. Restarts, deploys, or spin-downs wipe the SQLite database — users lose `/setup` state, P&L tracking, free-quota counters, and stored license unlocks. Paid users can re-run `/unlock <LICENSE_KEY>` (the key is in their Gumroad receipt). For production persistence, attach a Render persistent disk (paid) and point `DB_PATH` at it, or replace `db.py` with an external database.
+- **Ephemeral storage on Render free tier**: see *Persistence, restarts and Render's free tier* above. Committed SQLite state survives process restarts while the file exists, but a free-tier spin-down/redeploy can wipe it — users then lose `/setup` state, P&L, free-quota counters and stored unlocks. Paid users re-run `/unlock <LICENSE_KEY>` (key in their Gumroad receipt) to restore access.
 - **Single instance only**: SQLite and the in-memory rate limiter assume one process/instance. Do not scale horizontally without moving state to a shared store.
 - **Render free spin-down / cold starts**: Free services sleep after inactivity; the first request (including Telegram webhooks) may take tens of seconds to wake. Telegram retries deliveries, but very slow cold starts can delay replies.
 - **Daily reset is manual**: `/resetday` must be sent at the start of a trading day (or call `/setup` again). The bot does not auto-reset daily P/L at midnight.
-- **Pip assumptions**: default `pip_size = 0.0001` and `pip_value_per_lot = $10` fit USD-quoted majors; pass overrides for JPY crosses, non-USD accounts, gold, indices, etc. The bot does not convert account currency.
+- **Pip assumptions — and how to override them**: `/size` defaults to `pip_size = 0.0001` price units and `pip_value_per_lot = $10` per standard lot per pip. That only fits **USD-quoted major pairs** (EURUSD, GBPUSD, AUDUSD, …). For everything else pass the two optional arguments: `/size <entry> <stop> <pip_value_per_lot> <pip_size>`.
+  - JPY pair example (USDJPY 150.00 → 149.50, $6.70 per pip per lot): `/size 150.00 149.50 6.7 0.01` → 50 pips, risk $100.00, **0.29 lots**.
+  - The 3rd argument is the account-currency value of one pip for one standard lot; the 4th is the price distance of one pip (`0.01` for JPY pairs; for gold/indices use whatever your broker calls a pip, e.g. `0.1` or `0.01`).
+  - Both overrides are per `/size` call — they are not saved by `/setup`, so repeat them each time (or switch the account to `crypto` mode where size is simply risk ÷ price difference). They must be greater than 0; the bot does not fetch live pip values or convert account currency. `/help` shows the same override syntax.
 - **Crypto mode is unit-based**: quantity = risk / price difference; contract multipliers, tick sizes in contracts, or inverse contracts are not modeled. Use `step` to match your exchange's quantity precision.
 - **Drawdown** is tracked from the running peak of the equity recorded via `/pnl`; it is not broker-side live equity. Trailing vs. static drawdown rules differ per prop firm — verify yours.
 - **Manual P/L only**: trades are not imported from a broker/exchange; the user must log results with `/pnl`.
@@ -261,7 +316,7 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 
 ## Tests
 
-301 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), rate limiting, admin `/setwebhook`, Gumroad payload/signature/event handling, FastAPI routes, and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
+306 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), rate limiting, admin `/setwebhook`, Gumroad payload/signature/event handling, FastAPI routes, persistence across app restarts / simulated crashes / wiped disks (`tests/test_persistence.py`), and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
 
 ```bash
 python -m pytest
