@@ -144,7 +144,7 @@ Payments are collected by **Gumroad**, not by the bot — the bot only verifies 
    - Without resource subscriptions the bot still works: `/size` and `/status` re-verify through Gumroad's license API at most once every 24h, so refunds/ends are caught within a day — but revocation is not instant. For instant revocation, register the resource subscriptions.
 6. **Confirm the wiring after deploy:**
    - Gumroad Ping settings → **"Send test ping to URL"** → delivery shows HTTP 200, and Render logs `Gumroad webhook sale applied: matched=0 trusted=True test=True`. The row is stored in the `webhook_events` table.
-   - `401` + Render log `Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature/token` → the Ping signing secret does not match `GUMROAD_WEBHOOK_SECRET`, the `post_url` token is wrong, or signing is off on one side.
+   - `401` + Render log `Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature/token (...)` → the parenthesised reason says why: `signature=missing_header` means Gumroad sent no signature (Ping signing is off, or the test ping is unsigned), `signature=signature_mismatch` means the Ping signing secret in Gumroad does not match `GUMROAD_WEBHOOK_SECRET` in Render, `signature=stale_timestamp` means the clock skew exceeded 5 minutes, and `query_token_mismatch` means a `?token=` callback URL carries the wrong secret. The log never contains the secret, token or signature value.
    - `404` → wrong URL/path. A `5xx` means the Render service itself is down or still cold-starting.
 7. **How the bot treats each signal:**
 
@@ -347,7 +347,7 @@ If a new trade is attempted after the daily limit is hit, `/size` replies `TRADE
 
 ## Tests
 
-333 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), monthly/yearly membership billing, cancellation-vs-end webhook semantics, rate limiting, admin `/setwebhook`, Gumroad payload/signature/token/event handling, FastAPI routes, persistence across app restarts / simulated crashes / wiped disks (`tests/test_persistence.py`), and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
+335 tests cover the math/rounding edge cases, setup/input validation, alert thresholds, risk-guard blocking, free-tier quota and WAT day rollover, upgrade flow, unlock/re-verification (valid, revoked, transient failure, unverified activations), monthly/yearly membership billing, cancellation-vs-end webhook semantics, rate limiting, admin `/setwebhook`, Gumroad payload/signature/token/event handling, FastAPI routes, persistence across app restarts / simulated crashes / wiped disks (`tests/test_persistence.py`), and an end-to-end flow through the real httpx clients using `httpx.MockTransport`. Nothing touches the network.
 
 ```bash
 python -m pytest

@@ -330,6 +330,31 @@ class TestGumroadWebhook:
             assert harness.db.get_license(CHAT_ID).billing == "monthly"
         harness.close()
 
+    def test_rejected_webhook_logs_safe_diagnostic_reason(self, tmp_path, caplog):
+        secret = "whsec_supersecret"
+        harness, application = make_harness_and_app(tmp_path, gumroad_webhook_secret=secret)
+        with caplog.at_level(logging.WARNING, logger="riskguard.app"):
+            with TestClient(application) as client:
+                missing = client.post("/webhooks/gumroad", data={"resource_name": "sale"})
+                wrong = client.post(
+                    "/webhooks/gumroad",
+                    data={"resource_name": "sale"},
+                    headers={"X-Gumroad-Signature": f"t={int(time.time())},v1=deadbeef"},
+                )
+                bad_token = client.post(
+                    "/webhooks/gumroad?token=wrongtoken", data={"resource_name": "sale"}
+                )
+        assert missing.status_code == wrong.status_code == bad_token.status_code == 401
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("signature=missing_header" in m for m in messages)
+        assert any("signature=signature_mismatch" in m for m in messages)
+        assert any("query_token_mismatch" in m and "signature=missing_header" in m for m in messages)
+        for message in messages:
+            assert secret not in message
+            assert "wrongtoken" not in message
+            assert "deadbeef" not in message
+        harness.close()
+
     def test_unsigned_webhook_accepted_with_warning_when_no_secret(self, tmp_path, caplog):
         harness, application = make_harness_and_app(tmp_path, gumroad_webhook_secret="")
         unlock_user(harness)

@@ -371,6 +371,31 @@ class TestWebhookSignature:
     def test_empty_secret_rejected(self):
         assert verify_webhook_signature(self.BODY, sign(self.BODY), "", now=NOW) is False
 
+    def test_signature_diagnostics_explain_rejection_without_leaking_values(self):
+        from gumroad import verify_webhook_signature_detail
+
+        assert verify_webhook_signature_detail(self.BODY, None, "whsec_test", now=NOW) == (
+            False,
+            "missing_header",
+        )
+        assert verify_webhook_signature_detail(
+            self.BODY, f"t={NOW},v1=deadbeef", "whsec_test", now=NOW
+        ) == (False, "signature_mismatch")
+        ok, reason = verify_webhook_signature_detail(
+            self.BODY, sign(self.BODY, timestamp=NOW - 600), "whsec_test", now=NOW
+        )
+        assert ok is False and reason.startswith("stale_timestamp") and "600s" in reason
+        assert verify_webhook_signature_detail(self.BODY, sign(self.BODY), "whsec_test", now=NOW) == (
+            True,
+            "ok",
+        )
+        _, malformed = verify_webhook_signature_detail(self.BODY, "garbage", "whsec_test", now=NOW)
+        assert malformed == "malformed_header"
+        _, bad_ts = verify_webhook_signature_detail(self.BODY, "t=abc,v1=deadbeef", "whsec_test", now=NOW)
+        assert bad_ts == "malformed_timestamp"
+        for reason in ("missing_header", "signature_mismatch", "stale_timestamp"):
+            assert "whsec_test" not in reason and "deadbeef" not in reason
+
     def test_multiple_v1_values_secret_rotation(self):
         old = sign(self.BODY, secret="old-secret").split("v1=")[1]
         new = sign(self.BODY, secret="new-secret").split("v1=")[1]

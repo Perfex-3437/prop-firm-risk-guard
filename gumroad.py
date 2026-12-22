@@ -272,17 +272,25 @@ class GumroadClient:
 # ---------------------------------------------------------------------------
 
 
-def verify_webhook_signature(
+def verify_webhook_signature_detail(
     raw_body: bytes,
     signature_header: str | None,
     secret: str,
     *,
     now: float | None = None,
     max_skew_seconds: int = SIGNATURE_MAX_SKEW_SECONDS,
-) -> bool:
-    """Verify ``X-Gumroad-Signature: t=<unix>,v1=<hex>`` against the raw body."""
-    if not secret or not signature_header:
-        return False
+) -> tuple[bool, str]:
+    """Verify ``X-Gumroad-Signature`` and return ``(ok, reason)``.
+
+    ``reason`` is a short machine-readable diagnostic safe to log (it never
+    contains the secret or the signature value): ``ok``, ``secret_not_configured``,
+    ``missing_header``, ``malformed_header``, ``malformed_timestamp``,
+    ``stale_timestamp`` (with observed skew in seconds) or ``signature_mismatch``.
+    """
+    if not secret:
+        return False, "secret_not_configured"
+    if not signature_header or not signature_header.strip():
+        return False, "missing_header"
 
     timestamp: str | None = None
     signatures: list[str] = []
@@ -299,20 +307,40 @@ def verify_webhook_signature(
             signatures.append(value)
 
     if not timestamp or not signatures:
-        return False
+        return False, "malformed_header"
     if not (timestamp.isascii() and timestamp.isdigit()):
-        return False
+        return False, "malformed_timestamp"
 
     now_ts = time.time() if now is None else now
-    if abs(now_ts - int(timestamp)) > max_skew_seconds:
-        return False
+    skew = abs(now_ts - int(timestamp))
+    if skew > max_skew_seconds:
+        return False, f"stale_timestamp (skew {int(skew)}s > {int(max_skew_seconds)}s)"
 
     signed = timestamp.encode("ascii") + b"." + raw_body
     expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest().encode("ascii")
     for candidate in signatures:
         if hmac.compare_digest(expected, candidate.encode("utf-8", errors="replace")):
-            return True
-    return False
+            return True, "ok"
+    return False, "signature_mismatch"
+
+
+def verify_webhook_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    secret: str,
+    *,
+    now: float | None = None,
+    max_skew_seconds: int = SIGNATURE_MAX_SKEW_SECONDS,
+) -> bool:
+    """Verify ``X-Gumroad-Signature: t=<unix>,v1=<hex>`` against the raw body."""
+    ok, _reason = verify_webhook_signature_detail(
+        raw_body,
+        signature_header,
+        secret,
+        now=now,
+        max_skew_seconds=max_skew_seconds,
+    )
+    return ok
 
 
 # ---------------------------------------------------------------------------

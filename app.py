@@ -26,7 +26,11 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from bot import RiskGuardBot, TelegramSender
 from config import Settings
 from db import Database
-from gumroad import classify_gumroad_event, parse_webhook_payload, verify_webhook_signature
+from gumroad import (
+    classify_gumroad_event,
+    parse_webhook_payload,
+    verify_webhook_signature_detail,
+)
 
 log = logging.getLogger("riskguard.app")
 
@@ -188,14 +192,21 @@ def create_app(
             # subscription callbacks (refund, cancellation, subscription_*) are
             # not signed by Gumroad, so they authenticate with a ?token=<secret>
             # query parameter on the post_url instead.
-            signature_ok = verify_webhook_signature(raw_body, signature, secret)
+            signature_ok, signature_reason = verify_webhook_signature_detail(
+                raw_body, signature, secret
+            )
             token = request.query_params.get("token")
             token_ok = bool(token) and hmac.compare_digest(
                 token.encode("utf-8"), secret.encode("utf-8")
             )
             if not (signature_ok or token_ok):
+                reasons = [f"signature={signature_reason}"]
+                if token is not None and not token_ok:
+                    reasons.append("query_token_mismatch")
+                # Diagnostics only: never log the secret, token or signature value.
                 log.warning(
-                    "Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature/token"
+                    "Rejected Gumroad webhook: missing or invalid X-Gumroad-Signature/token (%s)",
+                    ", ".join(reasons),
                 )
                 raise HTTPException(status_code=401, detail="Invalid signature")
             trusted = True
